@@ -4972,6 +4972,14 @@ class Service:
             media = []
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                   else [src for kind, src in media if kind == "image"])
+        # a picture in the newest turn (after the last assistant message: a user's picture or a tool result's): run()
+        # may close its thinking sooner (MAYA_PICTURE_THINK_BUDGET); the turns after it keep the normal budget
+        given["_picture_turn"] = False
+        if images:
+            last = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+            tail = messages[last + 1:]
+            given["_picture_turn"] = bool(deepseek_images(tail) if getattr(self.template, "deepseek", False)
+                                          else [src for kind, src in media_of(tail) if kind == "image"])
         if images and isinstance(self.vision, ENGINE_VISION):
             # DeepSeek: the engine encodes the pictures itself; each placeholder the template wrote (user text's are
             # plain text, see render_ids) becomes its picture's span, the resized pixels go in the GENI file
@@ -6058,6 +6066,11 @@ class Service:
                 top = getattr(self, "think_budget_max", 0)
                 if top > think_budget > 0 and max_new and self.asked_max(sampling):
                     think_budget = min(top, max(think_budget, int(max_new) - THINK_LONG_RESERVE))
+                # a turn that brings a new picture (prepare's _picture_turn) may get a lower budget: DeepSeek V4.1 at
+                # Low can reason through 6000 tokens over one screenshot without answering. 0 or unset = off
+                picture_budget = int(os.environ.get("MAYA_PICTURE_THINK_BUDGET", "0") or 0)
+                if budgeted and picture_budget > 0 and (sampling or {}).get("_picture_turn"):
+                    think_budget = min(think_budget, picture_budget)
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)
                 if budgeted:
                     # Inkling: the forced close is its segment's end, the next message's opening and the text segment
@@ -6792,6 +6805,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
+        sampling["_picture_turn"] = kw.get("_picture_turn")
         sampling["_think_max"] = kw.get("_think_max")          # (GLM-5.3: Max's long budget, Service.asked_max)
         sampling["_think_after"] = kw.get("_think_after")      # (Inkling 2: what may follow a closed thinking)
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
@@ -7622,6 +7636,7 @@ def make_handler(svc: Service):
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
+                    "_picture_turn": kw.get("_picture_turn"),
                     "_think_max": kw.get("_think_max"),         # (GLM-5.3: Max's long budget, Service.asked_max)
                     "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
             cancel = threading.Event()
@@ -8542,6 +8557,7 @@ def make_handler(svc: Service):
                     sampling["_starts"] = kw.get("_starts")
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
+                sampling["_picture_turn"] = kw.get("_picture_turn")
                 sampling["_think_max"] = kw.get("_think_max")          # (GLM-5.3: Max's long budget, Service.asked_max)
                 sampling["_think_after"] = kw.get("_think_after")      # (Inkling 2: what may follow a closed thinking)
                 effective = {**svc.sampling_defaults, **svc.shared, **sampling}
@@ -8583,7 +8599,7 @@ def make_handler(svc: Service):
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
-            req = {**req, "_think_resume": kw.get("_think_resume")}
+            req = {**req, "_think_resume": kw.get("_think_resume"), "_picture_turn": kw.get("_picture_turn")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
             req = {**req, "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
@@ -8685,7 +8701,7 @@ def make_handler(svc: Service):
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
-            req = {**req, "_think_resume": kw.get("_think_resume")}
+            req = {**req, "_think_resume": kw.get("_think_resume"), "_picture_turn": kw.get("_picture_turn")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
             req = {**req, "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))

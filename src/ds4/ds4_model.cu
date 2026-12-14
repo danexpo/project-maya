@@ -65,6 +65,7 @@
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
+#include "maya/kernels/elementwise.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/f16_bits.hpp"
 #include "maya/kernels/glm_fast.hpp"
@@ -111,6 +112,7 @@
 #include <system_error>
 #include <tuple>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 
 #if defined(_MSC_VER)
@@ -1161,6 +1163,16 @@ struct Chunk {
     std::vector<int> lc_of;                  // expert -> its slot (-1: none)
     std::vector<int64_t> lc_writer;          // slot -> the item reading its expert into it
     uint64_t it_lc = 0;                      // items taken from the layer cache
+    // (DS4_READ_ASSIST, Impl::rs_launch) the other GPU's share of this device's next layer, as its flow_spec dealt it:
+    // the (chunk, layer) it is for, the share's first virtual slot (its experts are the layer's last), the experts in
+    // slot order; once the layer routed, which of them the other GPU took (the rest stream here as usual) and whether
+    // its sum is to be added (sh_T rows)
+    int sh_k = -1, sh_il = -1, sh_v0 = 0, sh_T = 0;
+    std::vector<int> sh_list;
+    std::vector<char> sh_took;
+    bool sh_job = false;
+    uint64_t sh_seq = 0;    // (the other GPU's worker's number for the layer's job)
+    double sh_tr[8] = {};   // (DS4_READ_ASSIST_TRACE) the layer's host times: start, routed, share out, own queued, ...
 };
 
 // the states a run of chunks keeps on the way, at most: the restore points inside it (feed_marks) and the checkpoint
@@ -1625,6 +1637,21 @@ struct Model::Impl {
     std::vector<Layer> L;
     std::vector<Src> srcs;
     std::vector<Group> groups;
+    // Decode Layer/source objects are saved for each read and restored before lending ends, snapshots are exported
+    // or another sequence runs. Shadows and missing Engram scratch use the destination's existing expert tail.
+    bool read_split_requested = false;
+    int read_split_want = 0, read_split_first = 0, read_split_end_layer = 0;
+    std::string read_split_why, read_split_limit;
+    struct ReadSplitRun {
+        struct State { void* home; void* away; size_t bytes; int dev = 0; };
+        std::vector<Layer> home;
+        std::vector<std::pair<int, Src>> sources;
+        std::vector<State> state;
+        std::vector<uint8_t> bounce;
+        std::vector<void*> pinned;
+        bool engram = false;
+        int first = 0;
+    };
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
     bool par = false;                 // threads mode (the windows: decode)
     bool prompt_par = false;          // the prompt path's chunks (a thread a GPU), as --tp / --threads asked
@@ -3488,6 +3515,9 @@ struct Model::Impl {
             mtp_graph_exec = nullptr;
         }
 #endif
+        rs_stop();
+        rs_free();
+        rs_unpin();
         if (rf_pre.joinable()) rf_pre.join();
         blas_skip.store(true);
         if (blas_th.joinable()) blas_th.join();   // (it uses the cuBLAS handles destroyed below)
@@ -7302,6 +7332,7 @@ struct Model::Impl {
             c_yd.resize((size_t) lane_nm * S * E);   // (a tensor-parallel layer's: each member's part a block)
         }
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
+        rs_early();   // (DS4_READ_ASSIST: its VRAM before the experts' placement)
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
         if (helper_id >= 0 && !helper_select(err)) return false;
@@ -7659,6 +7690,8 @@ struct Model::Impl {
             calibrate_paths();
         lane_setup();
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
+        read_split_setup();
+        rs_setup();
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
         reset();
         blas_warm_start();
@@ -10006,7 +10039,33 @@ struct Model::Impl {
             return a.first > b.first;
         });
         if (cand.size() > (size_t) (c.S + c.ring_n)) cand.resize((size_t) (c.S + c.ring_n));
+        // (DS4_READ_ASSIST: the layer's CPU-lane experts, likeliest first, dealt between this GPU and the other one -
+        //  its likely ones too, which mostly land after the layer routed anyway - the other one's share last in the
+        //  layer's virtual slots, this one's likely ones of its part its early reads as before)
+        const bool share = rs_run && l.nm == 1 && c.dev == l.dev;
         std::vector<char> is((size_t) l.n_exp, 0);
+        std::vector<std::pair<double, int>> dealt;
+        if (share) {
+            for (int e : l.host_list) {
+                const double p = sum > 0 ? pr[e] / sum : 0.0;
+                dealt.push_back({p >= 1.0 ? 1.0 : 1.0 - std::exp(picks * std::log1p(-p)), e});
+            }
+            std::stable_sort(dealt.begin(), dealt.end(),
+                             [](const std::pair<double, int>& a, const std::pair<double, int>& b) { return a.first > b.first; });
+            const double f = rs_frac[(size_t) c.dev];
+            double acc = 0.5;
+            const uint8_t* src[3];
+            for (const auto& x : dealt) {
+                acc += f;
+                if (acc >= 1.0 && rs_src(l, x.second, src)) {
+                    acc -= 1.0;
+                    is[(size_t) x.second] = 2;
+                }
+            }
+            cand.erase(std::remove_if(cand.begin(), cand.end(),
+                                      [&](const std::pair<double, int>& x) { return is[(size_t) x.second] == 2; }),
+                       cand.end());
+        }
         int j = 0;
         for (const auto& x : cand) {
             vs[x.second] = l.pv_n + j++;
@@ -10014,6 +10073,17 @@ struct Model::Impl {
         }
         for (int e : l.host_list)
             if (!is[(size_t) e]) vs[e] = l.pv_n + j++;
+        if (share) {
+            c.sh_k = k;
+            c.sh_il = il;
+            c.sh_v0 = l.pv_n + j;
+            c.sh_list.clear();
+            for (const auto& x : dealt)
+                if (is[(size_t) x.second] == 2) {
+                    vs[x.second] = l.pv_n + j++;
+                    c.sh_list.push_back(x.second);
+                }
+        }
         for (const auto& x : cand) flow_push(c, l, mi, k, x.second, vs[x.second]);
         c.n_spec = (int) cand.size();
         c.it_spec += cand.size();
@@ -10027,10 +10097,18 @@ struct Model::Impl {
             const int v = fit(c, i).v;
             if (b[(size_t) v + 1] == b[(size_t) v]) ++c.it_spec_unused;
         }
+        // (DS4_READ_ASSIST: the other GPU's share last - those it did not take streamed here, in their slots' order)
+        const bool sh = c.sh_k == k && c.sh_il == il;
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
+            if (sh && v >= c.sh_v0) continue;
             if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
         }
+        if (sh)
+            for (int e : c.sh_list) {
+                const int v = vs[e];
+                if (!(c.sh_job && c.sh_took[(size_t) e]) && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
+            }
     }
     // the next (chunk, layer) of the device after (k, il) in the run's order that streams experts (false: none) - a
     // long prompt's skip leaves out its early chunks' layers from Run::yoco on (kv_only there: no experts)
@@ -10387,15 +10465,18 @@ struct Model::Impl {
     }
     // the experts [i0, i1) of a sorted set (blobs at wbase + i * stride; bounds b on the host, d_bounds on the device)
     // over the chunk's rows, in pieces of at most C rows, each added into acc in pick order
+    // (DS4_READ_ASSIST: on stream so_ instead of the device's own, in pieces of at most cap_ rows)
     bool run_set(Dev& d, Chunk& c, const Layer& l, const uint8_t* wbase, int wb0, size_t stride, const int* d_bounds,
-                 const int* b, int i0, int i1, int T, std::string& err, const RunSlice* sl = nullptr) {
+                 const int* b, int i0, int i1, int T, std::string& err, const RunSlice* sl = nullptr,
+                 cudaStream_t so_ = nullptr, int cap_ = 0) {
         const int D = g.dim, FF = l.ffn;
+        const cudaStream_t ss = so_ != nullptr ? so_ : d.st;
         const int fused_env = fused_moe_acc_env();
         const auto& lay_ref = l.nm > 1 ? l.hlay : l.lay;
         const bool is_mixed_vram = (l.n_cls > 1 && wbase == l.vram_base);
 #if !defined(MAYA_USE_HIP)
-        const bool fused_eligible = lay_ref.fmt == 0 && !chunk_par() && dump_y == nullptr && c.row_w != nullptr &&
-                                    !is_mixed_vram && x3::mma_supported();
+        const bool fused_eligible = so_ == nullptr && cap_ <= 0 && lay_ref.fmt == 0 && !chunk_par() &&
+                                    dump_y == nullptr && c.row_w != nullptr && !is_mixed_vram && x3::mma_supported();
         const bool use_fused = fused_eligible && ((sl != nullptr && fused_env != 0) || fused_env > 0);
 #else
         const bool use_fused = false;
@@ -10404,11 +10485,12 @@ struct Model::Impl {
             err = "MoE slab slice requires fused EXL3 accumulation";
             return false;
         }
+        const int cap = cap_ > 0 ? std::min(cap_, c.C) : c.C;
         const int max_rows_cap =
             use_fused ? (sl != nullptr ? sl->h16_cap
                                        : std::max(c.C, (int) (((size_t) c.C * (size_t) D * sizeof(float)) /
                                                               ((size_t) FF * sizeof(uint16_t)))))
-                      : c.C;
+                      : cap;
         uint16_t* h16_buf =
             use_fused ? (sl != nullptr ? sl->h16_buf
                                        : (max_rows_cap > c.C ? reinterpret_cast<uint16_t*>(c.y) : c.h16))
@@ -10426,7 +10508,9 @@ struct Model::Impl {
             if (nrows > 0) {
                 x3::SetArgs sa;
 #if defined(MAYA_USE_HIP)
-                gg::iq::MmqRowsScope mmq_rows(nrows, b + i0);
+                // (DS4_READ_ASSIST's sets on its own stream: a set past cap_ rows takes the other kernels - the stream's
+                //  MMQ scratch was sized once for cap_, and growing it frees, which waits for the whole device)
+                gg::iq::MmqRowsScope mmq_rows(cap_ > 0 && nrows > cap ? 0 : nrows, b + i0);
                 gg::iq::FusedScratchScope fused_x(c.y, (size_t) c.C * D * sizeof(float));   // (the int8 rows)
 #endif
                 sa.wbase = wbase + (size_t) (i0 - wb0) * stride;   // (wbase: set member wb0's blob)
@@ -10450,7 +10534,7 @@ struct Model::Impl {
                 std::vector<int> fat;
                 const bool ringed = wbase >= c.ring && wbase < c.ring + (size_t) c.ring_n * c.ring_stride;
                 // (low-bit experts only, both roles: the MXFP4 tiles take every row of a set)
-                if (sa.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
+                if (so_ == nullptr && sa.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
                     gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4 && sa.mix.n == 0 && (!ringed || chunk_par()) &&
                     fat_ready(d, c, D, FF)) {
                     int rest = 0;
@@ -10489,15 +10573,15 @@ struct Model::Impl {
                     fq::set_down(fsa, c.h16, FF, c.y, D, d.st);
                 } else if (sa.lay.fmt == gg::kFmtMXFP4) {
                     if (sa.max_rows > 0)
-                        gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st, c.x16);   // (c.x16: rows_f16 of c.x)
+                        gg::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, ss, c.x16);   // (c.x16: rows_f16 of c.x)
                     for (const int i : fat)
                         if (!fat_gate_up(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i], b[i + 1] - b[i], a, D, FF,
-                                         d.st, err))
+                                         ss, err))
                             return false;
-                    if (sa.max_rows > 0) gg::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    if (sa.max_rows > 0) gg::set_down(sa, c.h16, FF, c.y, D, ss);
                     for (const int i : fat)
                         if (!fat_down(c, sa, sa.wbase + (size_t) (i - i0) * stride, b[i] - a, b[i + 1] - b[i], D, FF,
-                                      d.st, err))
+                                      ss, err))
                             return false;
                 } else if (use_fused) {
                     static const bool prerot_on = [] {
@@ -10512,14 +10596,14 @@ struct Model::Impl {
                     x3::set_down(sa, h16_buf, FF, acc_out, D, d.st);
                     did_fused = true;
                 } else {
-                    x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
-                    x3::set_down(sa, c.h16, FF, c.y, D, d.st);
+                    x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, ss);
+                    x3::set_down(sa, c.h16, FF, c.y, D, ss);
                 }
                 if (dump_y != nullptr && (dump_y_layer < 0 || l.il == dump_y_layer)) {
                     std::vector<int> bb(b + i0, b + j + 1);
                     std::vector<uint16_t> hv((size_t) nrows * FF);
                     std::vector<float> yv((size_t) nrows * D);
-                    CK(cudaStreamSynchronize(d.st));
+                    CK(cudaStreamSynchronize(ss));
                     CK(cudaMemcpy(hv.data(), c.h16, hv.size() * 2, cudaMemcpyDeviceToHost));
                     CK(cudaMemcpy(yv.data(), c.y, yv.size() * 4, cudaMemcpyDeviceToHost));
                     std::lock_guard<std::mutex> lk(dump_mu);
@@ -10533,9 +10617,9 @@ struct Model::Impl {
                 }
                 if (!did_fused) {
                     if (c.acc64 != nullptr && chunk_par())
-                        moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
+                        moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, ss);
                     else
-                        moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
+                        moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, ss);
                 }
             }
             i0 = j;
@@ -10558,6 +10642,616 @@ struct Model::Impl {
         }
         return dalloc(d, l.vram_tab, (size_t) l.n_exp, err, acct);
     }
+    // ---- DS4_READ_ASSIST: the waiting GPU computes a share of a one-chunk prompt's streamed experts
+    // Two GPUs, each its own layers: a prompt of one chunk runs on one after the other, and the waiting one idles with
+    // its PCIe link.  Each layer's CPU-lane experts that the working GPU would stream once the layer routed (all but the
+    // likely ones its ring holds early) are dealt, likeliest first, between it and the waiting GPU (flow_spec; the
+    // share is last in the layer's virtual slots, so the working GPU's own stream stays a run of ascending slots).  Once
+    // the layer routed, the waiting GPU takes the picked experts of its share: their weights over ITS link from the
+    // pinned RAM tier into a small ring of its own, the chunk's FFN input and routes over the host, the rows' weighted
+    // sum back into pinned memory, which the working GPU copies in and adds to the layer's sum before its residual.  Its
+    // other buffers are its own prompt buffers, idle until its own half (its stream waits for the hand-off; the earlier
+    // GPU's half is done).  The share is learned per working GPU from which of the two ended first (fixed: _FRAC).
+    struct RsDev {
+        static constexpr int kGE = 4;   // experts a ring group
+        uint8_t* ring = nullptr;
+        size_t stride = 0;
+        int slots = 0, ng = 0;
+        // as the waiting GPU: its compute and copy streams, a ring group's copies landed / its compute done, the inputs
+        // and the plan landed, the earlier half done (the earlier GPU's stream), the job's start and end (timed)
+        cudaStream_t s = nullptr, cp = nullptr;
+        std::vector<cudaEvent_t> ready, freed;
+        cudaEvent_t ev_x = nullptr, ev_plan = nullptr, ev_turn = nullptr, ev_t0 = nullptr, ev_done = nullptr;
+        bool plan_rec = false;
+        int* vs_d = nullptr;   // the share's virtual slots (the others' one slot past them)
+        int* vs_h = nullptr;   // ... pinned, as they go up
+        // as the working GPU: x's copy down (its stream, the event it waits for, its end), its own experts queued
+        cudaStream_t d2h = nullptr;
+        cudaEvent_t ev_xr = nullptr, ev_xd = nullptr, ev_w = nullptr;
+    };
+    // (rs_fixed: the share as set - DS4_READ_ASSIST_FRAC, 0.5 unless set; =learn: learned per working GPU)
+    bool rs_on = false, rs_run = false, rs_fixed = true, rs_check = false, rs_early_ok = false;
+    size_t rs_free0[2] = {}, rs_took[2] = {};   // (VRAM free before rs_early, and what it took, by GPU)
+    int rs_fail_at = 0;
+    std::atomic<int> rs_launches{0};   // (DS4_READ_ASSIST_TEST_FAIL=N, tests: the Nth share's layer fails once posted)
+    std::string rs_why;   // (rs_early's reason it stays off)
+    float* rs_chk = nullptr;   // (DS4_READ_ASSIST_CHECK) the same share's sum computed on the working GPU
+    double rs_chk_max = 0, rs_chk_rel = 0;   // a run's largest difference between the two, absolute and over the sum's
+    int rs_min = 128, rs_max_rows = 1024;   // the shortest prompt it shares; a set's rows at most (its MMQ scratch)
+    std::vector<RsDev> rs_dev;
+    float *rs_x = nullptr, *rs_rw = nullptr, *rs_part = nullptr;   // pinned: a chunk's x, its routes, the share's sum
+    int* rs_ids = nullptr;
+    size_t rs_rows = 0;   // the rows those hold
+    double rs_frac[2] = {0.5, 0.5};   // by the working GPU: the share of the experts it deals the other one
+    struct RsStat {
+        uint64_t layers = 0, n = 0, rows = 0, kept = 0, early = 0, big = 0, chk = 0, chk_same = 0;
+        double bytes = 0, job_ms = 0, wait_ms = 0;
+    };
+    RsStat rs_st[2];   // a run's, by the working GPU
+    // (DS4_READ_ASSIST_TRACE=1, debug) per layer: its host times from its start - routed, the share out, its own experts
+    // queued, the share's sum done, its own GPU work done, the sum queued (ms); the layer
+    bool rs_trace = false;
+    std::vector<std::array<double, 8>> rs_trv[2];
+    // the waiting GPU's work is put on its streams by a thread of its own: the host side of its copies can block (the
+    // pinned RAM tier's copies wait for ring slots), and the working GPU's thread must go on to its own experts
+    // (each job numbered: a post waits for the worker's job before it to have ended - one a run that failed left
+    //  included - and a take waits for its own job's number, so no job is ever taken for another)
+    struct RsWorker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::function<bool(std::string&)> job;
+        uint64_t job_seq = 0;
+        std::atomic<uint64_t> posted{0}, done{0};
+        bool quit = false, ok = true;
+        std::string err;
+    };
+    std::unique_ptr<RsWorker> rs_wk[2];
+    void rs_loop(RsWorker& w) {
+        for (;;) {
+            std::function<bool(std::string&)> j;
+            uint64_t seq = 0;
+            {
+                std::unique_lock<std::mutex> lk(w.mu);
+                w.cv.wait(lk, [&] { return w.quit || w.job != nullptr; });
+                if (w.quit) return;
+                j = std::move(w.job);
+                w.job = nullptr;
+                seq = w.job_seq;
+            }
+            std::string e;
+            const bool ok = j(e);
+            {
+                std::lock_guard<std::mutex> lk(w.mu);
+                w.ok = ok;
+                w.err = e;
+            }
+            w.done.store(seq, std::memory_order_release);
+        }
+    }
+    // every share job ended and its GPU work done (the run's end, its every way out)
+    void rs_quiesce() {
+        for (int di = 0; di < 2; ++di)
+            if (rs_wk[di]) rs_idle(di);
+        for (size_t di = 0; di < rs_dev.size(); ++di) {
+            cudaSetDevice(devs[di].id);
+            for (cudaStream_t q : {rs_dev[di].s, rs_dev[di].cp, rs_dev[di].d2h}) (void) cudaStreamSynchronize(q);
+        }
+        cudaGetLastError();
+    }
+    // worker cdi's jobs all ended (their work queued; their GPU work may still run)
+    void rs_idle(int cdi) {
+        RsWorker& w = *rs_wk[cdi];
+        while (w.done.load(std::memory_order_acquire) != w.posted.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    // a job for worker cdi, once its last one ended: its number
+    uint64_t rs_post(int cdi, std::function<bool(std::string&)> j) {
+        RsWorker& w = *rs_wk[cdi];
+        rs_idle(cdi);
+        uint64_t seq;
+        {
+            std::lock_guard<std::mutex> lk(w.mu);
+            seq = w.posted.load(std::memory_order_relaxed) + 1;
+            w.job = std::move(j);
+            w.job_seq = seq;
+            w.posted.store(seq, std::memory_order_release);
+        }
+        w.cv.notify_one();
+        return seq;
+    }
+    void rs_stop() {
+        for (auto& w : rs_wk)
+            if (w) {
+                {
+                    std::lock_guard<std::mutex> lk(w->mu);
+                    w->quit = true;
+                }
+                w->cv.notify_all();
+                if (w->th.joinable()) w->th.join();
+                w.reset();
+            }
+    }
+
+    // expert e of l in pinned RAM, where the flow DMAs it from (false: it stays the working GPU's)
+    bool rs_src(const Layer& l, int e, const uint8_t** src) const {
+        if (l.ram.empty() || l.ram[(size_t) e] < 0 || l.nm != 1) return false;
+        if (ram_pinned) {
+            const uint8_t* p = ram_slots[(size_t) l.ram[(size_t) e]];
+            for (int r = 0; r < 3; ++r) src[r] = p + l.lay.trellis[r];
+            return true;
+        }
+        if (copy_mode && cp_dma && NH == 1) {
+            const uint8_t* p = ram_part[(size_t) l.ram[(size_t) e]][0];
+            for (int r = 0; r < 3; ++r) src[r] = p + cp_lay[(size_t) l.il][(size_t) r];
+            return true;
+        }
+        return false;
+    }
+    void rs_free() {
+        for (size_t di = 0; di < rs_dev.size(); ++di) {
+            RsDev& r = rs_dev[di];
+            cudaSetDevice(devs[di].id);
+            if (r.ring) cudaFree(r.ring);
+            if (r.vs_d) cudaFree(r.vs_d);
+            for (cudaEvent_t* e : {&r.ev_x, &r.ev_plan, &r.ev_turn, &r.ev_t0, &r.ev_done, &r.ev_xr, &r.ev_xd, &r.ev_w})
+                if (*e) cudaEventDestroy(*e);
+            for (cudaEvent_t e : r.ready) if (e) cudaEventDestroy(e);
+            for (cudaEvent_t e : r.freed) if (e) cudaEventDestroy(e);
+#if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
+            if (r.s) gg::iq::light_release(r.s);   // (its light scratch, keyed by the stream: before it goes)
+#endif
+            for (cudaStream_t q : {r.s, r.cp, r.d2h})
+                if (q) cudaStreamDestroy(q);
+            if (r.vs_h) (void) cudaFreeHost(r.vs_h);
+        }
+        cudaGetLastError();
+        rs_dev.clear();
+    }
+    void rs_unpin() {
+        for (void* p : {(void*) rs_x, (void*) rs_rw, (void*) rs_part, (void*) rs_ids, (void*) rs_chk})
+            if (p) (void) cudaFreeHost(p);
+        rs_x = rs_rw = rs_part = rs_chk = nullptr;
+        rs_ids = nullptr;
+        rs_rows = 0;
+    }
+    // at load, before the experts' placement (what it takes is then the experts' room, not the reserve): the waiting
+    // GPU's ring, streams and thread on each GPU, and that thread's kernel scratch for its stream
+    void rs_early() {
+        const char* v = ds4_env("DS4_READ_ASSIST");
+        if (v == nullptr || std::atoi(v) == 0) return;
+        std::string why;
+#if !defined(MAYA_USE_HIP)
+        // (CUDA: its busy experts' FP16 GEMMs (DS4_FAT_ROWS) run on the device's own stream - not measured there)
+        why = "HIP builds only for now";
+#endif
+        if (!why.empty()) {
+        } else if (part_srv || !o.remote_part.empty()) why = "the pool (--part-from / --remote-part) is on";
+        else if (devs.size() != 2) why = "needs exactly two GPUs";
+        else if (groups.size() != 2 || groups[0].mem.size() != 1 || groups[1].mem.size() != 1) why = "tensor parallel is on";
+        else if (chunk <= 0 || chunks.size() != 2 || !chunks[0] || !chunks[1] || chunks[0]->ring_stride == 0 ||
+                 chunks[1]->ring_stride == 0)
+            why = "needs the chunked prompt path's rings on both GPUs";
+        else if (chunk_par()) why = "DS4_LANE_PARITY's exact sums are one GPU's";
+        else if (flow_helper) why = "DS4_FLOW_HELPER is on";
+        else if (rh_lead || rh_serve) why = "MAYA_MIXED_HELPER is on";
+        else if (back_grp >= 0) why = "DS4_SPLIT n@g is on";
+        for (const Layer& l : L)
+            if (why.empty() && !l.mtp && l.nm != 1) why = "tensor parallel is on";
+        const char* sl = ds4_env("DS4_READ_ASSIST_SLOTS");
+        const int slots = std::max(2, sl != nullptr ? std::atoi(sl) / RsDev::kGE : 2) * RsDev::kGE;
+        if (const char* r = ds4_env("DS4_READ_ASSIST_ROWS")) rs_max_rows = std::max(32, std::atoi(r));
+        if (const char* m = ds4_env("DS4_READ_ASSIST_MIN")) rs_min = std::max(1, std::atoi(m));
+        if (const char* c = ds4_env("DS4_READ_ASSIST_CHECK")) rs_check = std::atoi(c) != 0;
+        if (const char* t = ds4_env("DS4_READ_ASSIST_TRACE")) rs_trace = std::atoi(t) != 0;
+        if (const char* f = ds4_env("DS4_READ_ASSIST_FRAC")) {
+            rs_fixed = std::strcmp(f, "learn") != 0;
+            if (rs_fixed) rs_frac[0] = rs_frac[1] = std::max(0.0, std::min(0.95, std::atof(f)));
+        }
+        if (const char* t = ds4_env("DS4_READ_ASSIST_TEST_FAIL")) rs_fail_at = std::atoi(t);
+        size_t stride = 0;
+        int n_exp = 0;
+        if (why.empty()) {
+            stride = std::max(chunks[0]->ring_stride, chunks[1]->ring_stride);
+            for (const Layer& l : L) n_exp = std::max(n_exp, l.n_exp);
+        }
+        for (size_t di = 0; di < 2 && why.empty(); ++di) {
+            size_t tot = 0;
+            cudaSetDevice(devs[di].id);
+            if (mem_info(&rs_free0[di], &tot) != cudaSuccess) rs_free0[di] = 0;
+        }
+        rs_dev.assign(why.empty() ? 2 : 0, RsDev{});
+        for (size_t di = 0; di < rs_dev.size() && why.empty(); ++di) {
+            RsDev& r = rs_dev[di];
+            cudaSetDevice(devs[di].id);
+            size_t fr = 0, tot = 0;
+            const size_t bytes = (size_t) slots * stride;
+            // (before the placement: the ring out of the experts' room, the reserve and the measured late figure kept)
+            if (mem_info(&fr, &tot) != cudaSuccess || fr < bytes + keep_b(devs[di])) {
+                cudaGetLastError();
+                why = "CUDA" + std::to_string(devs[di].id) + " has " + std::to_string(fr >> 20) + " MiB free, the ring takes " +
+                      std::to_string(bytes >> 20);
+                break;
+            }
+            bool ok = cudaMalloc(&r.ring, bytes) == cudaSuccess && cudaMalloc(&r.vs_d, (size_t) n_exp * 4) == cudaSuccess &&
+                      cudaHostAlloc((void**) &r.vs_h, (size_t) n_exp * 4, cudaHostAllocPortable) == cudaSuccess &&
+                      cudaStreamCreateWithFlags(&r.s, cudaStreamNonBlocking) == cudaSuccess &&
+                      cudaStreamCreateWithFlags(&r.cp, cudaStreamNonBlocking) == cudaSuccess &&
+                      cudaStreamCreateWithFlags(&r.d2h, cudaStreamNonBlocking) == cudaSuccess;
+            for (cudaEvent_t* e : {&r.ev_x, &r.ev_plan, &r.ev_turn, &r.ev_xr, &r.ev_xd, &r.ev_w})
+                ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
+            ok = ok && cudaEventCreate(&r.ev_t0) == cudaSuccess && cudaEventCreate(&r.ev_done) == cudaSuccess;
+            r.stride = stride;
+            r.slots = slots;
+            r.ng = slots / RsDev::kGE;
+            r.ready.assign((size_t) r.ng, nullptr);
+            r.freed.assign((size_t) r.ng, nullptr);
+            for (int gi = 0; gi < r.ng; ++gi)
+                ok = ok && cudaEventCreateWithFlags(&r.ready[(size_t) gi], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&r.freed[(size_t) gi], cudaEventDisableTiming) == cudaSuccess;
+            if (!ok) why = "CUDA" + std::to_string(devs[di].id) + ": its ring, streams or events failed";
+        }
+        if (!why.empty()) {
+            rs_free();
+            rs_why = why;
+            return;
+        }
+        for (int di = 0; di < 2; ++di) {
+            rs_wk[di] = std::make_unique<RsWorker>();
+            rs_wk[di]->th = std::thread([this, di] { rs_loop(*rs_wk[di]); });
+        }
+        // (each thread's MMQ scratch for its stream at the largest set, and the light kernels' - grown later, a free
+        //  would wait for the whole device)
+        for (int di = 0; di < 2; ++di) {
+            const int id = devs[(size_t) di].id;
+            const cudaStream_t s = rs_dev[(size_t) di].s;
+            const int rows = rs_max_rows;
+            rs_post(di, [id, s, rows](std::string&) {
+                cudaSetDevice(id);
+#if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
+                (void) gg::iq::mmq_reserve(rows, s);
+                (void) gg::iq::light_reserve(s, RsDev::kGE);   // (the share's sets: a ring group's experts at most)
+#endif
+                (void) rows, (void) s;
+                cudaGetLastError();
+                return true;
+            });
+        }
+        for (int di = 0; di < 2; ++di) rs_idle(di);
+        for (size_t di = 0; di < 2; ++di) {   // (what it took before the placement, by GPU - its line at the setup)
+            size_t fr = 0, tot = 0;
+            cudaSetDevice(devs[di].id);
+            if (mem_info(&fr, &tot) == cudaSuccess && fr < rs_free0[di]) rs_took[di] = rs_free0[di] - fr;
+        }
+        cudaGetLastError();
+        rs_early_ok = true;
+    }
+    // at load, after the placement: whether the setting can work here, the pinned rows, the line
+    void rs_setup() {
+        if (!rs_early_ok) {
+            if (!rs_why.empty()) std::fprintf(stderr, "ds4: read share off (DS4_READ_ASSIST): %s\n", rs_why.c_str());
+            return;
+        }
+        std::string why;
+        if (!chunks[0]->flow || !chunks[1]->flow) why = "needs the prompt flow (a GGUF's experts) on both GPUs";
+        else if (!(ram_pinned || (copy_mode && cp_dma && NH == 1))) why = "the RAM tier's experts are not pinned in one part";
+        else if (!rs_pin(chunk)) why = "its pinned rows failed";   // (never pinned later: a pin mid-run stalls)
+        if (!why.empty()) {
+            const double mb = rs_dev.empty() ? 0.0 : (double) rs_dev[0].slots * rs_dev[0].stride / 1e6;
+            rs_stop();
+            rs_free();
+            std::fprintf(stderr, "ds4: read share off (DS4_READ_ASSIST): %s - its ring and scratch (about %.0f MB a GPU) were "
+                                 "taken before the experts' placement: that room stays unused this run of the engine\n",
+                         why.c_str(), mb + 20.0);
+            return;
+        }
+        rs_on = true;
+        char fs[48];
+        if (rs_fixed) std::snprintf(fs, sizeof fs, "%.2f (fixed)", rs_frac[0]);
+        else std::snprintf(fs, sizeof fs, "learned from %.2f", rs_frac[0]);
+        std::fprintf(stderr,
+                     "ds4: read share armed (DS4_READ_ASSIST): one-chunk prompts of %d tokens or more - the waiting GPU "
+                     "computes a share of each layer's streamed experts over its own link: a ring of %d slots (%.0f MB) "
+                     "on each GPU, sets of up to %d rows, %.0f MB pinned, the share %s; VRAM taken before the experts' "
+                     "placement: CUDA%d %.0f MB, CUDA%d %.0f MB\n",
+                     rs_min, rs_dev[0].slots, (double) rs_dev[0].slots * rs_dev[0].stride / 1e6, rs_max_rows,
+                     (double) rs_rows * (2 * g.dim + 2 * kPicks) * 4 / 1e6, fs, devs[0].id, rs_took[0] / 1e6, devs[1].id,
+                     rs_took[1] / 1e6);
+    }
+    // the pinned rows for chunks of up to T tokens (at load, for the whole chunk: a pin while the GPUs run can stall
+    // their queues for seconds - 11-09, two 0.3 GB pins before a 14K read: 16 s of the process's queues evicted)
+    bool rs_pin(int T) {
+        rs_unpin();
+        const size_t rows = ((size_t) T + 1023) & ~(size_t) 1023, D = (size_t) g.dim;
+        if (cudaHostAlloc((void**) &rs_x, rows * D * 4, cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &rs_part, rows * D * 4, cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &rs_rw, rows * kPicks * 4, cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &rs_ids, rows * kPicks * 4, cudaHostAllocPortable) != cudaSuccess ||
+            (rs_check && cudaHostAlloc((void**) &rs_chk, rows * D * 4, cudaHostAllocPortable) != cudaSuccess)) {
+            cudaGetLastError();
+            std::fprintf(stderr, "ds4: read share: pinning %.0f MB for %d-token prompts failed\n",
+                         (double) rows * (2 * D + 2 * kPicks) * 4 / 1e6, T);
+            rs_unpin();
+            return false;
+        }
+        rs_rows = rows;
+        return true;
+    }
+    // a run about to start: whether it shares (one chunk, not layer-major), its pinned rows grown to it
+    void rs_arm(int nk, int T, bool lm, bool multi) {
+        rs_run = false;
+        for (RsStat& s : rs_st) s = RsStat{};
+        for (auto& cp : chunks)
+            if (cp) {
+                cp->sh_k = cp->sh_il = -1;
+                cp->sh_job = false;
+                cp->sh_list.clear();
+            }
+        // (a part of a prompt of several chunks - with the read split, or pieces - not: never tested together)
+        if (!rs_on || lm || multi || nk != 1 || T < rs_min) return;
+        if (T > chunks[0]->C || T > chunks[1]->C || (size_t) T > rs_rows) return;
+        for (int di = 0; di < 2; ++di) rs_idle(di);   // (a run that failed may have left a job: it ends first)
+        for (size_t di = 0; di < rs_dev.size(); ++di) {
+            cudaSetDevice(devs[di].id);
+            for (cudaStream_t q : {rs_dev[di].s, rs_dev[di].cp, rs_dev[di].d2h}) (void) cudaStreamSynchronize(q);
+        }
+        cudaGetLastError();
+        rs_run = true;
+        rs_chk_max = rs_chk_rel = 0;
+        rs_trv[0].clear();
+        rs_trv[1].clear();
+    }
+    // (the working GPU, its layer routed - before the sort) the routes down on its stream, x on a stream of its own
+    bool rs_send(Dev& d, Chunk& c, int T, std::string& err) {
+        RsDev& r = rs_dev[(size_t) c.dev];
+        CK(cudaMemcpyAsync(rs_ids, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, d.st));
+        CK(cudaMemcpyAsync(rs_rw, c.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, d.st));
+        CK(cudaEventRecord(r.ev_xr, d.st));
+        CK(cudaStreamWaitEvent(r.d2h, r.ev_xr, 0));
+        CK(cudaMemcpyAsync(rs_x, c.x, (size_t) T * g.dim * 4, cudaMemcpyDeviceToHost, r.d2h));
+        CK(cudaEventRecord(r.ev_xd, r.d2h));
+        return true;
+    }
+    // the share's job on GPU cdi (its streams, ring and plan; cc: the buffers it computes in), its sum into out on the
+    // host (r.ev_done); the device back to `back` after
+    bool rs_job(int cdi, Chunk& cc, int T, const Layer& l, const std::vector<int>& je, const std::vector<int>& bh,
+                const std::vector<std::array<const uint8_t*, 3>>& src, float* out, int back, std::string& err) {
+        RsDev& r = rs_dev[(size_t) cdi];
+        Dev& dc = devs[(size_t) cdi];
+        const int E = g.dim, n = (int) je.size();
+        cudaSetDevice(dc.id);
+        if (r.plan_rec) CK(cudaEventSynchronize(r.ev_plan));
+        for (int e = 0; e < l.n_exp; ++e) r.vs_h[e] = n;   // (every other pick in slot n, past the share's rows)
+        for (int j = 0; j < n; ++j) r.vs_h[je[(size_t) j]] = j;
+        const cudaStream_t s = r.s, cp = r.cp;
+        {   // (after whatever its own stream holds: the earlier GPU's half; on the later one nothing - it queues its half
+            //  only once the hand-off came, which is after this layer's share was taken)
+            CK(cudaEventRecord(r.ev_turn, dc.st));
+            CK(cudaStreamWaitEvent(cp, r.ev_turn, 0));
+            CK(cudaStreamWaitEvent(s, r.ev_turn, 0));
+        }
+        CK(cudaEventRecord(r.ev_t0, cp));
+        CK(cudaMemcpyAsync(r.vs_d, r.vs_h, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, cp));
+        CK(cudaMemcpyAsync(cc.ridx, rs_ids, (size_t) T * kPicks * 4, cudaMemcpyHostToDevice, cp));
+        CK(cudaMemcpyAsync(cc.rw, rs_rw, (size_t) T * kPicks * 4, cudaMemcpyHostToDevice, cp));
+        CK(cudaMemcpyAsync(cc.x, rs_x, (size_t) T * E * 4, cudaMemcpyHostToDevice, cp));
+        CK(cudaEventRecord(r.ev_x, cp));
+        CK(cudaEventRecord(r.ev_plan, cp));
+        r.plan_rec = true;
+        CK(cudaStreamWaitEvent(s, r.ev_x, 0));
+        x3::rows_f16(cc.x, E, nullptr, T, E, cc.x16, s);
+        CK(cudaMemsetAsync(cc.acc, 0, (size_t) T * E * 4, s));
+        moe_sort(cc.ridx, T, l.k_exp, r.vs_d, n + 1, cc.bounds, cc.row_tok, cc.pos, s);
+#if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
+        (void) gg::iq::mmq_reserve(rs_max_rows, s);   // (this thread's scratch for s at its largest set, once)
+#endif
+        for (int i = 0, gi = 0; i < n; i += RsDev::kGE, ++gi) {
+            const int gn = std::min(RsDev::kGE, n - i), gb = gi % r.ng;
+            uint8_t* slot = r.ring + (size_t) gb * RsDev::kGE * r.stride;
+            if (gi >= r.ng) CK(cudaStreamWaitEvent(cp, r.freed[(size_t) gb], 0));
+            for (int j = 0; j < gn; ++j)
+                if (!flow_copy(l, 0, src[(size_t) (i + j)].data(), false, slot + (size_t) j * r.stride, nullptr, cp)) {
+                    const cudaError_t e = cudaGetLastError();
+                    err = "read share: layer " + std::to_string(l.il) + " expert " + std::to_string(je[(size_t) (i + j)]) +
+                          "'s copy to CUDA" + std::to_string(dc.id) + ": " + cudaGetErrorString(e);
+                    cudaSetDevice(back);
+                    return false;
+                }
+            CK(cudaEventRecord(r.ready[(size_t) gb], cp));
+            CK(cudaStreamWaitEvent(s, r.ready[(size_t) gb], 0));
+            if (!run_set(dc, cc, l, slot, i, r.stride, cc.bounds, bh.data(), i, i + gn, T, err, s, rs_max_rows)) {
+                cudaSetDevice(back);
+                return false;
+            }
+            CK(cudaEventRecord(r.freed[(size_t) gb], s));
+        }
+        CK(cudaMemcpyAsync(out, cc.acc, (size_t) T * E * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaEventRecord(r.ev_done, s));
+        kick(cp);
+        kick(s);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+            err = std::string("read share: CUDA") + std::to_string(dc.id) + ": " + cudaGetErrorString(e);
+            cudaSetDevice(back);
+            return false;
+        }
+        cudaSetDevice(back);
+        return true;
+    }
+    // (DS4_READ_ASSIST_CHECK=1, debug: slow) the same share computed on the working GPU too, in buffers of its own for
+    // the call, over its own link - the same kernels on the same inputs: rs_take compares the two sums
+    bool rs_check_job(int wdi, int T, const Layer& l, const std::vector<int>& je, const std::vector<int>& bh,
+                      const std::vector<std::array<const uint8_t*, 3>>& src, std::string& err) {
+        Dev& d = devs[(size_t) wdi];
+        Chunk t;
+        t.C = T;
+        const size_t E = (size_t) g.dim, Z = (size_t) T, K = (size_t) kPicks, FF = (size_t) l.ffn;
+        std::vector<void*> mine;
+        bool ok = true;
+        const auto get = [&](auto*& p, size_t bytes) {
+            void* v = nullptr;
+            ok = ok && cudaMalloc(&v, bytes) == cudaSuccess;
+            p = (std::remove_reference_t<decltype(p)>) v;
+            if (v) mine.push_back(v);
+        };
+        cudaSetDevice(d.id);
+        get(t.x, Z * E * 4), get(t.x16, Z * E * 2), get(t.acc, Z * E * 4), get(t.y, Z * E * 4 + 128);
+        get(t.ridx, Z * K * 4), get(t.rw, Z * K * 4), get(t.row_tok, Z * K * 4), get(t.pos, Z * K * 4);
+        get(t.bounds, 2048 * 4), get(t.h16, Z * FF * 2);
+        if (ok) ok = rs_job(wdi, t, T, l, je, bh, src, rs_chk, d.id, err);
+        else err = "read share check: no room for its buffers on CUDA" + std::to_string(d.id);
+        if (ok) ok = cudaEventSynchronize(rs_dev[(size_t) wdi].ev_done) == cudaSuccess;
+        for (void* v : mine) cudaFree(v);
+        cudaGetLastError();
+        return ok;
+    }
+    // (the working GPU's thread, the layer's bounds b on the host) the picked experts of the other GPU's share onto it
+    bool rs_launch(Layer& L0, int T, const std::vector<int>& b, std::string& err) {
+        Chunk& cw = *chunks[(size_t) L0.dev];
+        cw.sh_job = false;
+        const int wdi = L0.dev, hdi = 1 - wdi;
+        RsDev& rw = rs_dev[(size_t) wdi];
+        RsDev& r = rs_dev[(size_t) hdi];
+        Dev& dh = devs[(size_t) hdi];
+        Chunk& ch = *chunks[(size_t) hdi];
+        const Layer& l = L0;
+        const int E = g.dim;
+        std::vector<int> je, bh(1, 0);
+        std::vector<std::array<const uint8_t*, 3>> src;
+        cw.sh_took.assign((size_t) l.n_exp, 0);
+        RsStat& st_ = rs_st[(size_t) wdi];
+        ++st_.layers;
+        for (int e : cw.sh_list) {
+            const int v = L0.vs_pin[e], n = b[(size_t) v + 1] - b[(size_t) v];
+            std::array<const uint8_t*, 3> p{};
+            if (n <= 0) continue;
+            if (!rs_src(l, e, p.data())) {   // (none taken then: the working GPU's stream needs the share whole or none)
+                ++st_.kept;
+                je.clear();
+                break;
+            }
+            je.push_back(e);
+            st_.big += n > rs_max_rows;
+            bh.push_back(bh.back() + n);
+            src.push_back(p);
+        }
+        const int n = (int) je.size();
+        CK(cudaEventSynchronize(rw.ev_xd));   // (x on the host: the next layer's copy may overwrite it then)
+        if (n == 0 || T > ch.C || n + 2 > 2048) return true;
+        const Layer* lp = &l;
+        Chunk* chp = &ch;
+        const int hid = devs[(size_t) hdi].id;
+        cw.sh_seq = rs_post(hdi, [this, hdi, chp, T, lp, je, bh, src, hid](std::string& e) {
+            return rs_job(hdi, *chp, T, *lp, je, bh, src, rs_part, hid, e);
+        });
+        if (rs_check && !rs_check_job(wdi, T, l, je, bh, src, err)) return false;
+        cudaSetDevice(devs[(size_t) wdi].id);
+        for (int e : je) cw.sh_took[(size_t) e] = 1;
+        cw.sh_job = true;
+        cw.sh_T = T;
+        st_.n += (uint64_t) n;
+        st_.rows += (uint64_t) bh.back();
+        st_.bytes += (double) n * (double) l.blob;
+        return true;
+    }
+    // (the working GPU, its own experts queued) the share's sum in once the other GPU is done, the share learned
+    bool rs_take(Dev& d, Chunk& c, std::string& err) {
+        if (!c.sh_job) return true;
+        c.sh_job = false;
+        const int wdi = c.dev, T = c.sh_T;
+        RsDev& rw = rs_dev[(size_t) wdi];
+        RsDev& r = rs_dev[(size_t) (1 - wdi)];
+        RsStat& st_ = rs_st[(size_t) wdi];
+        CK(cudaEventRecord(rw.ev_w, d.st));
+        kick(d.st);
+        // which ends first: the other GPU's share, or this one's own experts (its stream past them)
+        const double t0 = now_ms();
+        bool w_first = false;
+        double t_w = 0;
+        RsWorker& wk = *rs_wk[1 - wdi];
+        for (;;) {
+            if (wk.done.load(std::memory_order_acquire) == c.sh_seq) {   // (this layer's job queued: then its end)
+                {
+                    std::lock_guard<std::mutex> lk(wk.mu);
+                    if (!wk.ok) {
+                        err = wk.err.empty() ? "read share: the other GPU's job failed" : wk.err;
+                        return false;
+                    }
+                }
+                const cudaError_t q = cudaEventQuery(r.ev_done);
+                if (q == cudaSuccess) break;
+                if (q != cudaErrorNotReady) CK(q);
+            }
+            if (!w_first && cudaEventQuery(rw.ev_w) == cudaSuccess) {
+                w_first = true;
+                t_w = now_ms();
+            }
+            if (!flow_pump(c, err)) return false;
+            std::this_thread::yield();
+        }
+        const double t1 = now_ms();
+        if (rs_trace) {   // (the share's end; its own GPU work's end, waited for here)
+            c.sh_tr[4] = t1;
+            if (!w_first) CK(cudaEventSynchronize(rw.ev_w));
+            c.sh_tr[5] = w_first ? t_w : now_ms();
+        }
+        if (rs_check) {   // (DS4_READ_ASSIST_CHECK: the two GPUs' sums of the same share)
+            double mx = 0, sq = 0, dq = 0;
+            bool same = true;
+            for (size_t i = 0; i < (size_t) T * g.dim; ++i) {
+                const double a = rs_part[i], b = rs_chk[i];
+                same = same && std::memcmp(&rs_part[i], &rs_chk[i], 4) == 0;
+                mx = std::max(mx, std::fabs(a - b));
+                sq += b * b;
+                dq += (a - b) * (a - b);
+            }
+            const double rel = sq > 0 ? std::sqrt(dq / sq) : 0.0;
+            rs_chk_max = std::max(rs_chk_max, mx);
+            rs_chk_rel = std::max(rs_chk_rel, rel);
+            ++st_.chk;
+            st_.chk_same += same;
+        }
+        if (w_first) st_.wait_ms += t1 - t_w;
+        else ++st_.early;
+        float jm = 0;
+        if (cudaEventElapsedTime(&jm, r.ev_t0, r.ev_done) == cudaSuccess) st_.job_ms += jm;
+        cudaGetLastError();
+        (void) t0;
+        if (!rs_fixed) {   // (the working GPU idle for it: less; else more)
+            double& f = rs_frac[(size_t) wdi];
+            f = w_first ? std::max(0.05, f - 0.02) : std::min(0.9, f + 0.01);
+        }
+        CK(cudaMemcpyAsync(c.y, rs_part, (size_t) T * g.dim * 4, cudaMemcpyHostToDevice, d.st));
+        maya::kernels::add_inplace(c.acc, c.y, (int64_t) T * g.dim, (void*) d.st);
+        if (rs_trace) c.sh_tr[6] = now_ms();
+        return true;
+    }
+    void rs_report(int n) {
+        if (!rs_on) return;
+        for (int wdi = 0; wdi < 2; ++wdi) {
+            const RsStat& s = rs_st[wdi];
+            if (s.layers == 0) continue;
+            std::fprintf(stderr,
+                         "ds4 read share, CUDA%d's layers: %d tokens; CUDA%d computed %llu of their streamed experts "
+                         "(%llu rows, %.1f GB over its link) in %llu layers, its jobs %.0f ms; CUDA%d waited %.0f ms for "
+                         "them (the share first in %llu layers); %llu experts of more than %d rows off MMQ, %llu layers kept whole; share now "
+                         "%.2f\n",
+                         devs[(size_t) wdi].id, n, devs[(size_t) (1 - wdi)].id, (unsigned long long) s.n,
+                         (unsigned long long) s.rows, s.bytes / 1e9, (unsigned long long) s.layers, s.job_ms,
+                         devs[(size_t) wdi].id, s.wait_ms, (unsigned long long) s.early, (unsigned long long) s.big,
+                         rs_max_rows, (unsigned long long) s.kept, rs_frac[wdi]);
+            for (const auto& a : rs_trv[wdi])
+                std::fprintf(stderr, "ds4 read share trace, layer %d: routed %.1f, share out %.1f, own queued %.1f, share done "
+                                     "%.1f, own done %.1f, sum queued %.1f ms\n",
+                             (int) a[7], a[1], a[2], a[3], a[4], a[5], a[6]);
+            if (s.chk > 0)
+                std::fprintf(stderr,
+                             "ds4 read share check, CUDA%d's layers: %llu shares computed on both GPUs, %llu bit-identical; "
+                             "largest difference %.3g (%.3g of the sum's norm) in the run\n",
+                             devs[(size_t) wdi].id, (unsigned long long) s.chk, (unsigned long long) s.chk_same,
+                             rs_chk_max, rs_chk_rel);
+        }
+    }
+
     bool load_dense(int di, std::string& err) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
@@ -11430,6 +12124,18 @@ struct Model::Impl {
                 mroom.push_back(std::max(0.0, ((double) fr - (double) keep_b(dm))) * o.vram_experts);
                 // (#1156: the experts' room is all the figure can still grow by - a plan with none left is not "short")
                 if (dm.late_room != 0) dm.late_room = (size_t) mroom.back();
+                // (DS4_TEST_EXPERT_ROOM_MB=a,b, tests: each GPU's experts' room at most this, by device index - the same
+                //  VRAM expert count start after start, whatever the desktop took, for bit-exact A/B checks)
+                if (const char* tr = std::getenv("DS4_TEST_EXPERT_ROOM_MB")) {
+                    std::vector<double> cap;
+                    for (const char* q = tr; *q;) {
+                        char* e = nullptr;
+                        cap.push_back(std::strtod(q, &e) * 1048576.0);
+                        if (e == q) break;
+                        q = *e == ',' ? e + 1 : e;
+                    }
+                    if ((size_t) m < cap.size() && cap[(size_t) m] > 0) mroom.back() = std::min(mroom.back(), cap[(size_t) m]);
+                }
                 own.push_back(mroom.back());
                 charged = charged || commit_charged(devs[(size_t) m]);
             }
@@ -11695,9 +12401,11 @@ struct Model::Impl {
                 const char* e = std::getenv("DS4_EXL3_LEND_STATIC");
                 return e == nullptr || std::atoi(e) != 0;
             }();
+            const size_t split_room = di == 1 ? read_split_tail_room() : 0;
+            const size_t target = std::max(need + split_room, vneed);
             int x3_kmax = std::min(min_slots - 1, recent_n);
             if (c.x3_lend && x3_lend_more && min_slots >= 4 && recent_n > 0) {
-                const int want_k = (int) ((std::max(need, vneed) + step - 1) / step);
+                const int want_k = (int) ((target + step - 1) / step);
                 int cap_k = std::min(min_slots - 2, std::max(recent_n, min_slots / 2));
                 const uint64_t avail = ram_room();
                 if (avail != ~uint64_t{0} && step > 0) {
@@ -11707,8 +12415,12 @@ struct Model::Impl {
                 x3_kmax = std::max(x3_kmax, std::min(want_k, cap_k));
             }
             const int kmax = c.x3_lend ? x3_kmax : min_slots - 1;
-            const int k = (int) std::min<size_t>((std::max(need, vneed) + step - 1) / step, (size_t) std::max(0, kmax));
+            const int k = (int) std::min<size_t>((target + step - 1) / step, (size_t) std::max(0, kmax));
             const size_t cap = (size_t) k * step;
+            if (split_room > 0)
+                std::fprintf(stderr, "ds4: read split tail: CUDA%d, %.1f MiB requested beyond prompt buffers, "
+                                     "%.1f MiB available; resident expert counts unchanged\n",
+                             d.id, split_room / 1048576.0, cap > need ? (cap - need) / 1048576.0 : 0.0);
             if (vneed > cap)
                 std::fprintf(stderr, "ds4: CUDA%d keeps too few experts in VRAM (%d a layer) to lend a picture its room: "
                                      "a picture takes %.0f MiB of free memory while it is read\n",
@@ -26196,6 +26908,7 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         prof_mark(d, 0, true);
+        if (rs_trace && rs_run && !kv_only) c.sh_tr[0] = now_ms();
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
@@ -27489,6 +28202,9 @@ struct Model::Impl {
             route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
+        // (DS4_READ_ASSIST: this layer's share planned - its routes and x down to the host for the other GPU)
+        const bool rs_this_send = c.flow && rs_run && c.sh_k == wp.k && c.sh_il == L0.il && !c.sh_list.empty();
+        if (rs_this_send && !rs_send(d, c, T, err)) return false;
         if (hpp && !side && !hp_ensure(*stage, d, c.C, err)) return false;
         if (l.n_exp <= 512) {
             VsPack512 vp{};
@@ -27591,6 +28307,22 @@ struct Model::Impl {
             b.assign(c.bounds_pin, c.bounds_pin + n_vs + 1);
         }
         if (hpp && !side && !hp_launch(L0, T, b.data(), hp_v0, hp_ran, err)) return false;
+        const bool rs_this = c.flow && rs_run && c.sh_k == wp.k && c.sh_il == L0.il && !c.sh_list.empty();
+        // (DS4_TEST_LAYER_FAIL=N, tests: the Nth routed layer of the prompt flow fails here, once - a run's failure
+        //  handling without the read share: the control for DS4_READ_ASSIST_TEST_FAIL)
+        static const int t_layer_fail = std::getenv("DS4_TEST_LAYER_FAIL") ? std::atoi(std::getenv("DS4_TEST_LAYER_FAIL")) : 0;
+        static std::atomic<int> t_layers{0};
+        if (c.flow && t_layer_fail > 0 && ++t_layers == t_layer_fail) {
+            err = "the failure DS4_TEST_LAYER_FAIL asked for, layer " + std::to_string(L0.il);
+            return false;
+        }
+        if (rs_trace) c.sh_tr[1] = now_ms();
+        if (rs_this && !rs_launch(L0, T, b, err)) return false;   // (the other GPU starts on its share)
+        if (rs_this && c.sh_job && rs_fail_at > 0 && ++rs_launches == rs_fail_at) {   // (tests: a failure while it runs)
+            err = "read share: the failure DS4_READ_ASSIST_TEST_FAIL asked for, layer " + std::to_string(L0.il);
+            return false;
+        }
+        if (rs_trace) c.sh_tr[2] = now_ms();
         // pv_n is this run's resident prefix: slots lent to buffers are streamed, not hits.
         if (S.collect_prefill && !S.prefill.add_bounds(b.data(), (size_t) n_vs, (size_t) L0.pv_n)) {
             err = "invalid prefill routing bounds for statistics";
@@ -27635,6 +28367,22 @@ struct Model::Impl {
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err)) ||
                 (hp_ran && !hp_join(*stage, d, c, T, err)))
                 return false;
+            if (rs_trace) {
+                c.sh_tr[3] = now_ms();
+                c.sh_tr[4] = c.sh_tr[5] = c.sh_tr[6] = -1;
+                c.sh_tr[7] = L0.il;
+            }
+            const bool rs_had = c.sh_job;
+            if (!rs_take(d, c, err)) return false;   // (DS4_READ_ASSIST: the other GPU's sum added)
+            if (rs_trace && rs_run) {
+                if (!rs_had) {   // (its own GPU work's end, for the line)
+                    CK(cudaStreamSynchronize(s));
+                    c.sh_tr[5] = now_ms();
+                }
+                std::array<double, 8> a;
+                for (int i = 0; i < 8; ++i) a[(size_t) i] = i == 0 || i == 7 || c.sh_tr[i] < 0 ? c.sh_tr[i] : c.sh_tr[i] - c.sh_tr[0];
+                rs_trv[(size_t) c.dev].push_back(a);
+            }
             if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
             static const bool flow_ar_dma = [] {
                 const char* on = ds4_env("DS4_FLOW_AR_DMA");
@@ -28871,6 +29619,18 @@ struct Model::Impl {
                     } else {
                         c.h_inv_valid = false;
                         Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
+                        // (DS4_READ_ASSIST: the hand-off waited for by this thread, not by a kernel spinning at the head
+                        //  of this GPU's stream for the whole first half - the share's streams may share its hardware
+                        //  queue, and the earlier GPU waits for their work)
+                        if (rs_run) {
+                            while ((int) (*(volatile const unsigned*) a.hand_flag[slot] - wp.win) < 0) {
+                                if (eg_abort.load(std::memory_order_acquire)) {
+                                    err = "read share: the earlier GPU's part of the run failed";
+                                    return false;
+                                }
+                                std::this_thread::sleep_for(std::chrono::microseconds(20));
+                            }
+                        }
                         const int nprev = L[(size_t) il - 1].nm;
                         const int hr0 = (run.yoco >= 0 && il > run.yoco) ? run.r0(k, il) : 0;
                         const int hrows = T - hr0;
@@ -31498,6 +32258,435 @@ struct Model::Impl {
                          yl, g.nl - 1, devs[(size_t) L[(size_t) yl].dev].id, a, n - a);
     }
 
+    // Before expert allocation: estimate shadow room from the loaded tensors, including all possible snapshot
+    // slots. No new device bytes: place_experts relocates existing expert slots from main allocations to the tail.
+    // The exact eligibility/byte check is still made per read after all flow buffers and virtual slots exist.
+    size_t read_split_tail_room() {
+        const char* v = ds4_env("DS4_READ_SPLIT");
+        if (!v || devs.size() != 2 || groups.size() != 2 || groups[0].mem.size() != 1 ||
+            groups[1].mem.size() != 1 || !chunks[1] || !chunks[1]->borrow || chunks[1]->x3_lend) return 0;
+        char* end = nullptr;
+        const long want = std::strtol(v, &end, 10);
+        int boundary = 0;
+        while (boundary < g.nl && L[(size_t) boundary].dev == 0) ++boundary;
+        if (end == v || *end != '\0' || want < 1 || want >= boundary || boundary >= g.nl || head_dev != 1) return 0;
+        for (int il = 0; il < g.nl; ++il) {
+            const Layer& l = L[(size_t) il];
+            // Extra tail slots must replace exactly the same byte count in main allocations, including alignment.
+            if (l.nm != 1 || l.dev != (il < boundary ? 0 : 1) || l.lay.fmt != gg::kFmtMXFP4 ||
+                l.n_cls != 1 || unit(l) != align256(unit(l))) return 0;
+        }
+        size_t bytes = 0;
+        bool eg = false;
+        std::vector<int> sources;
+        for (int il = boundary - 1; il >= want; --il) {
+            Layer& l = L[(size_t) il];
+            if (l.cand_src || l.uses_cand) break;
+            size_t nb = 0;
+            // vs_dev is allocated later; its byte count is already known.
+            if (!read_split_buffers(l, [&](auto&, size_t n, bool) { nb += align256(n); return n > 0; })) break;
+            for (int i = 0; i < kSnapN; ++i) {
+                if (!l.snap_win[i]) nb += align256((size_t) g.win * win_rb());
+                if (l.c_kv && !l.snap_kv[i]) nb += 2 * align256((size_t) l.ratio * g.hd * sizeof(float));
+            }
+            bytes += nb;
+            eg = eg || l.eg >= 0;
+            for (int si : {l.src, l.ix_src ? l.ik_src : -1})
+                if (si >= 0 && std::find(sources.begin(), sources.end(), si) == sources.end()) sources.push_back(si);
+        }
+        for (int si : sources) {
+            const Src& sr = srcs[(size_t) si];
+            if (sr.ckv[0]) bytes += align256((size_t) sr.cap * ckv_rb());
+            if (sr.ik[0]) bytes += align256((size_t) sr.cap * ik_rb());
+        }
+        if (eg && !chunks[1]->has_eg)
+            read_split_eg_buffers(chunk, [&](auto&, size_t n) { bytes += align256(n); return true; });
+        return bytes;
+    }
+
+    // Read-only placement of a contiguous suffix. Candidate producers stay put: their top-k hand-off is part of
+    // the chunk pipeline. KV/index sources and Engram may move; every moved expert uses the ordinary streaming flow.
+    void read_split_setup() {
+        const char* v = ds4_env("DS4_READ_SPLIT");
+        if (v == nullptr) return;
+        char* end = nullptr;
+        const long want = std::strtol(v, &end, 10);
+        if (end != v && *end == '\0' && want == 0) {
+            std::fprintf(stderr, "ds4: read split off: requested 0\n");
+            return;
+        }
+        read_split_requested = true;
+        if (end == v || *end != '\0' || want < 1 || want >= g.nl)
+            read_split_why = "boundary must be an integer in [1, n_layers)";
+        else if (devs.size() != 2)
+            read_split_why = "requires exactly two devices";
+        else if (groups.size() != 2 || groups[0].mem.size() != 1 || groups[1].mem.size() != 1)
+            read_split_why = "tensor parallel is active";
+        else if (chunk <= 0 || chunks.size() != 2 || !chunks[0] || !chunks[1] ||
+                 !chunks[0]->flow || !chunks[1]->flow || !chunks[1]->borrow)
+            read_split_why = "requires two GGUF flows and destination prompt lending";
+        else if (helper_n > 0 || lc_arena != nullptr)
+            read_split_why = "helper GPUs or lent-RAM copies not covered";
+        else {
+            read_split_want = (int) want;
+            int boundary = 0;
+            while (boundary < g.nl && L[(size_t) boundary].dev == 0) ++boundary;
+            bool contiguous = boundary > 0 && boundary < g.nl && head_dev == 1;
+            for (int il = 0; il < g.nl; ++il)
+                contiguous = contiguous && L[(size_t) il].nm == 1 &&
+                             L[(size_t) il].dev == (il < boundary ? 0 : 1) &&
+                             L[(size_t) il].grp == devs[(size_t) L[(size_t) il].dev].grp;
+            if (!contiguous || want >= boundary)
+                read_split_why = "requires a contiguous 0/1 layer split and an earlier boundary";
+            else {
+                read_split_end_layer = boundary;
+                read_split_first = boundary;
+                for (int il = boundary - 1; il >= want; --il) {
+                    const Layer& l = L[(size_t) il];
+                    const char* why = l.cand_src || l.uses_cand ? "candidate producer/consumer not covered"
+                                      : l.lay.fmt != gg::kFmtMXFP4 || l.n_cls != 1 || !l.maddr.empty()
+                                          ? "expert layout not covered"
+                                      : unit(l) > chunks[1]->ring_stride || l.n_exp + 2 > chunks[1]->bc_n
+                                          ? "destination expert staging too small" : nullptr;
+                    // The existing publisher emits KV and index keys together from a KV owner. Do not invent a
+                    // separate publication protocol for an independent index owner or a backwards source edge.
+                    bool covered = l.owns_k == l.kv_src && (!l.owns_k || l.ik_src == l.src);
+                    for (int si : {l.src, l.ix_src ? l.ik_src : -1}) {
+                        if (si < 0) continue;
+                        const Src& sr = srcs[(size_t) si];
+                        covered = covered && sr.layer <= il && L[(size_t) sr.layer].dev == 0 && sr.ckv[0];
+                    }
+                    if (l.ix_src && l.ik_src >= 0) covered = covered && srcs[(size_t) l.ik_src].ik[0];
+                    if (!why && !covered) why = "source ownership/publication graph not covered";
+                    if (why) {
+                        read_split_limit = "layer " + std::to_string(il) + ": " + why;
+                        break;
+                    }
+                    read_split_first = il;
+                }
+                if (read_split_first == boundary)
+                    read_split_why = read_split_limit;
+            }
+        }
+        if (!read_split_why.empty())
+            std::fprintf(stderr, "ds4: read split off: %s\n", read_split_why.c_str());
+        else
+            std::fprintf(stderr, "ds4: read split armed: requested %d, eligible layers %d-%d on CUDA%d; "
+                                 "source mirrors and Engram scratch budgeted per read, experts stream%s%s\n",
+                         read_split_want, read_split_first, read_split_end_layer - 1, devs[1].id,
+                         read_split_limit.empty() ? "" : "; limited by ", read_split_limit.c_str());
+    }
+
+    // Visit exactly the allocations a layer's chunk kernels read/write. Use the same inventory for the
+    // byte budget and for rebasing pointers; matrix strides describe the loaded representation (including DENSE_REQ).
+    // f32/f16raw may widen/convert the file's tensor, so count values, not the file's bytes or dense_bytes estimate.
+    template<class F> bool read_split_buffers(Layer& l, F&& take) {
+        auto mat = [&](x3::Mat& m) {
+            if (m.k == 0 || m.n == 0) return true;
+            if (m.fmt == 0)
+                return m.ld == 0 && take(m.trellis, x3::trellis_bytes_k2(m.k, m.n, m.k2), false) &&
+                       take(m.suh, (size_t) m.k * 2, false) && take(m.svh, (size_t) m.n * 2, false);
+            size_t row = 0;
+            if (m.fmt == gg::kFmtBF16) row = (size_t) (m.ld ? m.ld : m.k) * 2;
+            else if (m.fmt == gg::kFmtQ8_0) row = m.ld ? (size_t) m.ld : (size_t) m.k / 32 * gg::kQ8Bytes;
+            else if (m.fmt == gg::kFmtGG) row = m.ld ? (size_t) m.ld : gg::type_row_bytes(m.gg_type, m.k);
+            return row > 0 && take(m.raw, (size_t) m.n * row, false);
+        };
+        auto values = [&](const char* name) -> size_t {
+            const Tensor* t = pk.get(l.name + name);
+            if (!t) return 0;
+            if (t->dtype == "Q8_0") return t->bytes / gg::kQ8Bytes * 32;
+            return t->bytes / (t->dtype == "F32" ? 4 : 2);
+        };
+        for (x3::Mat* m : {&l.wq_a, &l.wq_b, &l.wkv, &l.wo_b, &l.s1, &l.s2, &l.s3, &l.i_wq_b,
+                           &l.c_wkv, &l.c_wgate, &l.i_wk, &l.eg_wkv})
+            if (!mat(*m)) return false;
+        for (int gi = 0; gi < l.ogn; ++gi)
+            if (!mat(l.wo_a[gi])) return false;
+        for (const auto& p : {std::make_pair(&l.q_norm, "attn.q_norm.weight"),
+                             {&l.kv_norm, "attn.kv_norm.weight"}, {&l.sink, "attn.attn_sink"},
+                             {&l.attn_norm, "attn_norm.weight"}, {&l.ffn_norm, "ffn_norm.weight"},
+                             {&l.hca_fn, "hc_attn_fn"}, {&l.hca_scale, "hc_attn_scale"}, {&l.hca_base, "hc_attn_base"},
+                             {&l.hcf_fn, "hc_ffn_fn"}, {&l.hcf_scale, "hc_ffn_scale"}, {&l.hcf_base, "hc_ffn_base"},
+                             {&l.gate_bias, "ffn.gate.bias"}, {&l.gate_bias_vl, "ffn.gate.bias_vl"},
+                             {&l.c_norm, "attn.compressor.norm.weight"}, {&l.ik_norm, "attn.indexer.k_norm.weight"}})
+            if (*p.first && (!values(p.second) || !take(*p.first, values(p.second) * 4, false))) return false;
+        if (l.gate_w.f && !take(l.gate_w.f, (size_t) l.n_exp * g.dim * 4, false)) return false;
+        if (l.gate_w.h && !take(l.gate_w.h, (size_t) l.n_exp * g.dim * 2, false)) return false;
+        if (l.i_wproj && !take(l.i_wproj, values("attn.indexer.weights_proj.weight") * 2, false)) return false;
+        if (l.eg_w && !take(l.eg_w, (size_t) g.hc * g.dim * 4, false)) return false;
+        if (!take(l.vs_dev, (size_t) l.n_exp * sizeof(int), false) ||
+            !take(l.win, (size_t) g.win * win_rb(), true)) return false;
+        const size_t partial = (size_t) l.ratio * g.hd * sizeof(float);
+        if (l.c_kv && (!take(l.c_kv, partial, true) || !take(l.c_score, partial, true))) return false;
+        for (int i = 0; i < kSnapN; ++i) {
+            if (l.snap_win[i] && !take(l.snap_win[i], (size_t) g.win * win_rb(), true)) return false;
+            if (l.snap_kv[i] && (!take(l.snap_kv[i], partial, true) || !take(l.snap_sc[i], partial, true))) return false;
+        }
+        // ring_bak/c_snap/c_rows are speculative decode scratch, never read or written by layer_chunk.
+        return true;
+    }
+
+    std::vector<int> read_split_sources(int first) const {
+        std::vector<int> ids;
+        for (int il = first; il < read_split_end_layer; ++il) {
+            const Layer& l = L[(size_t) il];
+            for (int si : {l.src, l.ix_src ? l.ik_src : -1})
+                if (si >= 0 && std::find(ids.begin(), ids.end(), si) == ids.end()) ids.push_back(si);
+        }
+        return ids;
+    }
+    bool read_split_engram(int first) const {
+        if (chunks[1]->has_eg) return false;
+        for (int il = first; il < read_split_end_layer; ++il)
+            if (L[(size_t) il].eg >= 0) return true;
+        return false;
+    }
+    // Only the missing Engram buffers; do not relayout the destination's ordinary chunk buffers or change its C.
+    template<class F> bool read_split_eg_buffers(int per, F&& take) {
+        Chunk& c = *chunks[1];
+        const size_t cols = (size_t) (pk.eg_ngram - 1) * pk.eg_heads, hd = (size_t) pk.eg_hd;
+        return take(c.eg_x, 256 * cols * hd * 4) && take(c.eg_x16, 256 * cols * hd * 2) &&
+               take(c.eg_kv, (size_t) 256 * (g.hc + 1) * g.dim * 4) &&
+               take(c.eg_rows, (size_t) per * cols * (hd + hd / 32));
+    }
+    // Bounded host staging: the existing CUDA API names are mapped by the HIP build too. No peer access required.
+    bool read_split_copy(void* dst, int to, const void* src, int from, size_t bytes,
+                         std::vector<uint8_t>& bounce, std::string& err) {
+        for (size_t at = 0; at < bytes; at += bounce.size()) {
+            const size_t n = std::min(bytes - at, bounce.size());
+            CK(cudaSetDevice(devs[(size_t) from].id));
+            CK(cudaMemcpy(bounce.data(), (const uint8_t*) src + at, n, cudaMemcpyDeviceToHost));
+            CK(cudaSetDevice(devs[(size_t) to].id));
+            CK(cudaMemcpy((uint8_t*) dst + at, bounce.data(), n, cudaMemcpyHostToDevice));
+        }
+        return true;
+    }
+
+    bool read_split_begin(ReadSplitRun& r, int nk, int per, bool multi_chunk, std::string& err) {
+        if (!read_split_requested) return true;
+        const char* why = !read_split_why.empty() ? read_split_why.c_str()
+                        : !multi_chunk ? "fewer than two chunks in the prompt plan" : nullptr;
+        auto refuse = [&](const char* reason) {
+            std::fprintf(stderr, "ds4: read split skipped: %s\n", reason);
+            return true;
+        };
+        if (why) return refuse(why);
+        Dev& d = devs[1];
+        Chunk& c = *chunks[1];
+        // Only already-budgeted lending room, never --reserve-mib. The usual buffers stay at the tail's end;
+        // shadow weights/state occupy a suffix of the remaining tail. Fewer layers if that suffix is too small.
+        const size_t need = lay_chunk(c, per, nullptr, 2);
+        if (!lent || d.tail == nullptr || need + 256 > d.tail_bytes)
+            return refuse("no destination lending room");
+        const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
+        size_t bytes = 0, layers_bytes = 0;
+        std::string limit = read_split_limit;
+        int first = read_split_end_layer;
+        for (int il = first - 1; il >= read_split_first; --il) {
+            size_t nb = 0;
+            if (!read_split_buffers(L[(size_t) il], [&](auto& p, size_t n, bool) {
+                    if (!p || !n) return false;
+                    nb += align256(n);
+                    return true;
+                })) {
+                limit = "layer " + std::to_string(il) + ": dense/state buffer representation not covered";
+                break;
+            }
+            const size_t trial_layers = layers_bytes + nb;
+            nb = trial_layers;
+            for (int si : read_split_sources(il)) {
+                const Src& sr = srcs[(size_t) si];
+                if (sr.ckv[0]) nb += align256((size_t) sr.cap * ckv_rb());
+                if (sr.ik[0]) nb += align256((size_t) sr.cap * ik_rb());
+            }
+            if (read_split_engram(il))
+                read_split_eg_buffers(per, [&](auto&, size_t n) { nb += align256(n); return true; });
+            if (b0 < 256 || nb > b0 - 256) {
+                limit = "layer " + std::to_string(il) + ": weights/state/mirrors/scratch exceed destination tail room";
+                break;
+            }
+            bytes = nb;
+            layers_bytes = trial_layers;
+            first = il;
+        }
+        if (first == read_split_end_layer)
+            return refuse(limit.c_str());
+        // borrow_begin has drained cache swaps/recent fills. Do not rebase a Layer until both streams are idle.
+        for (size_t di = 0; di < devs.size(); ++di) {
+            CK(cudaSetDevice(devs[di].id));
+            CK(cudaStreamSynchronize(devs[di].st));
+            CK(cudaStreamSynchronize(chunks[di]->cs));
+        }
+        // Allocate host transport before overwriting any expert slot. These buffers belong to this call, not to
+        // the model's persistent allocation lists; a shortfall refuses this read and the guard releases them.
+        auto pin = [&](auto& p, size_t n, bool mapped) {
+            void* v = nullptr;
+            const auto e = cudaHostAlloc(&v, n + 64, cudaHostAllocPortable | (mapped ? cudaHostAllocMapped : 0));
+            if (e != cudaSuccess) {
+                (void) cudaGetLastError();   // optional allocation: the ordinary read must not inherit its error
+                return false;
+            }
+            r.pinned.push_back(v);
+            std::memset(v, 0, n + 64);
+            p = (std::decay_t<decltype(p)>) v;
+            return true;
+        };
+        std::vector<std::pair<int, Src>> sources;
+        for (int si : read_split_sources(first)) {
+            sources.push_back({si, srcs[(size_t) si]});
+            Src& sr = sources.back().second;
+            const int owner = sr.layer >= first && sr.layer < read_split_end_layer ? 1 : L[(size_t) sr.layer].dev;
+            sr.readers.clear();
+            for (const Layer& l : L) {
+                if (l.src != si && !(l.ix_src && l.ik_src == si)) continue;
+                const int reader = l.il >= first && l.il < read_split_end_layer ? 1 : l.dev;
+                if (reader != owner && std::find(sr.readers.begin(), sr.readers.end(), reader) == sr.readers.end())
+                    sr.readers.push_back(reader);
+            }
+            sr.remote = !sr.readers.empty();
+            // Moving a source and all its consumers removes the old remote reader, otherwise the producer would
+            // wait forever for an acknowledgement from its own device on the third chunk.
+            if (sr.remote) {
+                const size_t stage = x_cap() * (ckv_rb() + ik_rb());
+                if ((!sr.x_stage && !pin(sr.x_stage, stage, true)) ||
+                    (!sr.x_stage1 && !pin(sr.x_stage1, stage, true)) ||
+                    (!sr.x_flag && !pin(sr.x_flag, 32 * sizeof(unsigned), true)) ||
+                    (!sr.x_flag1 && !pin(sr.x_flag1, 32 * sizeof(unsigned), true)) ||
+                    (!sr.x_ack && !pin(sr.x_ack, 2 * devs.size() * 32 * sizeof(unsigned), true)))
+                    return refuse("source hand-off host allocation failed");
+            }
+        }
+        if (read_split_engram(first)) {
+            r.engram = true;
+            const size_t row = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (pk.eg_hd + pk.eg_hd / 32);
+            for (int sl = 0; sl < 2; ++sl)
+                if (!pin(c.eg_host[sl], (size_t) per * pk.eg_layers * row, false))
+                    return refuse("Engram host staging allocation failed");
+        }
+        const size_t start = b0 - bytes;
+        for (Layer& l : L) {
+            if (l.mtp || l.dev != 1 || l.n_main >= l.n_slots) continue;
+            const size_t off = (size_t) (l.xbase - d.tail);
+            const int keep = tail_keep(off, align256(unit(l)), d.tail_step, start, l.n_slots - l.n_main);
+            l.pv_n = std::min(l.pv_n, l.n_main + keep);
+        }
+        // From here, even a failed copy must hand the newly lent slots back (forward_chunks' Lent guard).
+        r.first = first;
+        r.bounce.resize(1u << 20);
+        std::vector<Layer> away;
+        away.reserve((size_t) (read_split_end_layer - first));
+        size_t used = 0;
+        for (int il = first; il < read_split_end_layer; ++il) {
+            away.push_back(L[(size_t) il]);
+            Layer& l = away.back();
+            if (!read_split_buffers(l, [&](auto& p, size_t n, bool state) {
+                    if (used > bytes || align256(n) > bytes - used) {
+                        err = "read split: shadow inventory exceeds its budget";
+                        return false;
+                    }
+                    void* dst = d.tail + start + used;
+                    used += align256(n);
+                    if (!read_split_copy(dst, 1, p, 0, n, r.bounce, err)) return false;
+                    if (state) r.state.push_back({(void*) p, dst, n});
+                    p = (std::decay_t<decltype(p)>) dst;
+                    return true;
+                })) return false;
+            l.dev = 1;
+            l.grp = d.grp;
+            l.pv_n = 0;   // every expert streamed, including the home device's resident experts
+        }
+        for (auto& entry : sources) {
+            Src& sr = entry.second;
+            const Src& home = srcs[(size_t) entry.first];
+            const bool moved = sr.layer >= first && sr.layer < read_split_end_layer;
+            auto mirror = [&](std::vector<uint8_t*>& p, const std::vector<uint8_t*>& original, size_t row) {
+                if (!original[0]) return true;
+                const size_t nb = (size_t) sr.cap * row;
+                if (used > bytes || align256(nb) > bytes - used) {
+                    err = "read split: source mirror exceeds its budget";
+                    return false;
+                }
+                p[1] = d.tail + start + used;
+                used += align256(nb);
+                // Seed from the bound sequence's owner, including its reused prefix. Return the complete mirror
+                // to every original allocation that decode will read (owner and old remote mirror, if present).
+                if (!read_split_copy(p[1], 1, original[0], 0, nb, r.bounce, err)) return false;
+                if (moved) r.state.push_back({original[0], p[1], nb, 0});
+                if (original[1]) r.state.push_back({original[1], p[1], nb, 1});
+                return true;
+            };
+            if (!mirror(sr.ckv, home.ckv, ckv_rb()) || !mirror(sr.ik, home.ik, ik_rb())) return false;
+        }
+        if (r.engram && !read_split_eg_buffers(per, [&](auto& p, size_t nb) {
+                if (used > bytes || align256(nb) > bytes - used) {
+                    err = "read split: Engram scratch exceeds its budget";
+                    return false;
+                }
+                p = (std::decay_t<decltype(p)>) (d.tail + start + used);
+                used += align256(nb);
+                CK(cudaMemset(p, 0, nb));
+                return true;
+            })) return false;
+        for (auto& entry : sources) {
+            r.sources.push_back({entry.first, std::move(srcs[(size_t) entry.first])});
+            srcs[(size_t) entry.first] = std::move(entry.second);
+        }
+        r.home.reserve(away.size());
+        for (size_t j = 0; j < away.size(); ++j) {
+            Layer& l = L[(size_t) first + j];
+            r.home.push_back(std::move(l));
+            l = std::move(away[j]);
+        }
+        plan_streams();
+        std::fprintf(stderr, "ds4: read split active: requested %d, layers %d-%d on CUDA%d, %d chunks, "
+                             "%.1f MiB weights/state/mirrors/scratch from %.1f MiB tail room; all moved experts stream%s%s\n",
+                     read_split_want, first, read_split_end_layer - 1, d.id, nk,
+                     bytes / 1048576.0, b0 / 1048576.0, limit.empty() ? "" : "; limited by ", limit.c_str());
+        return true;
+    }
+
+    bool read_split_end(ReadSplitRun& r, std::string& err) {
+        if (r.home.empty() && r.pinned.empty()) return true;
+        bool ok = true;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            cudaError_t e = cudaSetDevice(devs[di].id);
+            if (e == cudaSuccess) e = cudaStreamSynchronize(devs[di].st);
+            if (e == cudaSuccess) e = cudaStreamSynchronize(chunks[di]->cs);
+            if (e != cudaSuccess) { ok = false; err = cudaGetErrorString(e); }
+        }
+        if (!r.home.empty())
+            for (const auto& s : r.state)
+                if (ok) ok = read_split_copy(s.home, s.dev, s.away, 1, s.bytes, r.bounce, err);
+        for (auto& entry : r.sources) srcs[(size_t) entry.first] = std::move(entry.second);
+        r.sources.clear();
+        for (size_t j = 0; j < r.home.size(); ++j) {
+            Layer& l = L[(size_t) r.first + j];
+            r.home[j].last_picks = std::move(l.last_picks);
+            l = std::move(r.home[j]);
+        }
+        r.home.clear();
+        if (r.engram) {
+            Chunk& c = *chunks[1];
+            c.eg_x = c.eg_kv = nullptr;
+            c.eg_x16 = nullptr;
+            c.eg_rows = c.eg_host[0] = c.eg_host[1] = nullptr;
+            r.engram = false;
+        }
+        for (void* p : r.pinned) {
+            // A failed synchronization may leave a device using host staging. Retain it until model teardown.
+            if (!ok) { host_allocs.push_back(p); continue; }
+            const cudaError_t e = cudaFreeHost(p);
+            if (e != cudaSuccess) { ok = false; err = cudaGetErrorString(e); host_allocs.push_back(p); }
+        }
+        r.pinned.clear();
+        if (!ok) {
+            lend_broken = true;   // partial state must never reach decode, restore, or another prompt
+            std::fprintf(stderr, "ds4: read split hand-back failed: %s; model reload required\n", err.c_str());
+        }
+        return ok;
+    }
+
     // n tokens at positions pos .. in chunks of equal size (at most `chunk`), pipelined over the groups; the logits of
     // the last min(logits_rows, 16) rows (logits_rows > 16: a run of one chunk, every row's into chunk_logits).
     // whole (Model::feed_part): the n tokens are chunks [k0, k1) of that plan, read as its one call reads them - the
@@ -31689,6 +32878,20 @@ struct Model::Impl {
                     return false;
             }
         }
+        ReadSplitRun read_split_run;
+        struct ReadSplitEnd {
+            Impl* p;
+            ReadSplitRun& run;
+            ~ReadSplitEnd() {
+                std::string e;
+                (void) p->read_split_end(run, e);
+            }
+        } read_split_guard{this, read_split_run};   // before Lent's destructor, on every early return too
+        // A part may contain one chunk of a multi-chunk prompt. Relocation lasts only for this call, even when
+        // lending is held between parts: seq_bind, slots, pre-read and decode always see the home addresses.
+        // A yield ends every worker at the existing shared chunk boundary; hand-back below precedes fed_n's return.
+        const bool split_multi = fp.ends.size() >= 2 || (after > 0 && (int64_t) n + after > per);
+        if (!read_split_begin(read_split_run, (int) run.T.size(), per, split_multi, err)) return false;
         const int T_last = run.T.back();
         n_logits = logits_all ? 0 : std::min(logits_rows, T_last);
         const double tl = now_ms();
@@ -31896,6 +33099,16 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di)
             if (di < chunks.size() && chunks[di] != nullptr)
                 chunks[di]->at_k.store(-1, std::memory_order_release);
+        // (DS4_READ_ASSIST: whether this run shares - one chunk of a plan of one, no read split, not a pool part; off again on every way out)
+        rs_arm((int) run.T.size(), run.T[0], lm, split_multi || !read_split_run.home.empty() || !read_split_run.pinned.empty() ||
+               part_run || part_srv);
+        struct RsEnd {   // (every way out: the share's jobs ended and their GPU work done before the run's state is let go -
+            Impl* p;     //  a failed run's cleanup must not race a share still reading or writing; 11-09 SH10: a failure
+            ~RsEnd() {   //  injected under --no-expert-cache was followed by a GPU read fault, 2 of 2 - unverified fix)
+                if (p->rs_run) p->rs_quiesce();
+                p->rs_run = false;
+            }
+        } rs_end_{this};
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
@@ -32110,6 +33323,7 @@ struct Model::Impl {
                               : "DS4_CHECK_LEND (YOCO): a restored donor VRAM slab differs from its pre-lend snapshot";
             return false;
         }
+        if (!read_split_end(read_split_run, err)) return false;
         // (before the cache looks at the slots again; no decode after a mismatch or a failure) - or, a part of a prompt
         // read in parts with more to come, its room kept for the next part (DS4_PROMPT_KEEP_LEND=0: handed back)
         if (took == n && !run_end && whole != nullptr && keep_lend_on() && lend_hold(fp.at, k1, per)) {
@@ -32194,6 +33408,8 @@ struct Model::Impl {
                              (unsigned long long) c.it_spec_unused, c.wait_ms);
             }
         }
+        if (rs_run && (o.verbose || std::getenv("DS4_FLOW_STATS") != nullptr)) rs_report(n);
+        rs_run = false;
         if (flow_check_now)   // (DS4_FLOW_HELPER_CHECK: each member's line, the run's every pool item compared)
             for (size_t di = 0; di < chunks.size(); ++di) {
                 const Chunk& c = *chunks[di];

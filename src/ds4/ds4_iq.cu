@@ -2469,6 +2469,7 @@ struct LightBuf {
     int8_t* q = nullptr;
     float* d = nullptr;
     size_t cap = 0;
+    int max_exp = kLightMaxExp;   // (light_reserve: a stream whose sets are smaller - DS4_READ_ASSIST's - sized to them)
 };
 std::mutex g_lmu;
 std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
@@ -2477,7 +2478,7 @@ LightBuf* light_buf(cudaStream_t s, int k) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
     LightBuf& b = g_light[{dev, s}];
-    const size_t need = (size_t) kLightMaxExp * kLightRows * (size_t) std::max(k, 8192);
+    const size_t need = (size_t) b.max_exp * kLightRows * (size_t) std::max(k, 8192);
     if (b.cap < need) {
         if (b.q != nullptr) cudaFree(b.q);
         if (b.d != nullptr) cudaFree(b.d);
@@ -2538,7 +2539,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     if (gu && a.act != kActSwiglu && (a.tg == kMXFP4 || (split_gu(a) && a.graw == nullptr))) return false;
     if (gu && split_gu(a) && (a.graw == nullptr || a.tg == kMXFP4 || a.tu == kMXFP4)) return false;
     LightBuf* b = light_buf(s, K);
-    if (b == nullptr) return false;
+    if (b == nullptr || a.n_exp > b->max_exp) return false;
     const int lmax = light_max_rows(a.max_rows);
     if (lmax <= 0) return false;
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
@@ -3431,6 +3432,39 @@ bool mmq_down(const SetArgs& a, cudaStream_t s) {
 }
 
 }  // namespace
+
+// (DS4_READ_ASSIST) this thread's MMQ scratch for the current device and stream sized for sets of `rows` rows now, so
+// no later set of at most that many grows it: a growth frees the old buffers, and a free waits for the whole device -
+// which never ends while another stream of it waits for this thread's work (the waiting GPU's hand-off)
+bool mmq_reserve(int rows, cudaStream_t s) {
+    if (!mmq_on() || rows <= 0) return false;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return false;
+    return mmq_scratch(device, s).ensure(std::min(rows, kMmqCap), 512);
+}
+// (DS4_READ_ASSIST) the light sets' scratch for the current device and stream, for sets of up to max_exp experts,
+// allocated now (a set of more experts on that stream takes the tiles)
+bool light_reserve(cudaStream_t s, int max_exp) {
+    if (!light_on()) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    {
+        std::lock_guard<std::mutex> lk(g_lmu);
+        g_light[{dev, s}].max_exp = std::max(1, std::min(max_exp, kLightMaxExp));
+    }
+    return light_buf(s, 8192) != nullptr;
+}
+// ... and given back (before the stream is destroyed)
+void light_release(cudaStream_t s) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return;
+    std::lock_guard<std::mutex> lk(g_lmu);
+    const auto it = g_light.find({dev, s});
+    if (it == g_light.end()) return;
+    if (it->second.q != nullptr) (void) cudaFree(it->second.q);
+    if (it->second.d != nullptr) (void) cudaFree(it->second.d);
+    g_light.erase(it);
+}
 
 #endif
 

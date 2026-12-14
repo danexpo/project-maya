@@ -137,6 +137,15 @@ private:
     void* previous_;
     size_t previous_bytes_;
 };
+#if !defined(MAYA_DS4_IQ_ONLY)
+// (DS4_READ_ASSIST) this thread's MMQ scratch for the current device and stream sized for sets of up to `rows` rows
+// now (false: MMQ off, or no room - the sets then take the other kernels as before)
+bool mmq_reserve(int rows, cudaStream_t s);
+// (DS4_READ_ASSIST) the light sets' scratch for the current device and stream, for sets of up to max_exp experts,
+// allocated now; light_release gives it back
+bool light_reserve(cudaStream_t s, int max_exp);
+void light_release(cudaStream_t s);
+#endif
 #endif
 bool set_gate_up(const SetArgs& a, cudaStream_t s);
 bool set_down(const SetArgs& a, cudaStream_t s);
