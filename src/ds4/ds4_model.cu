@@ -38523,6 +38523,10 @@ void Model::set_ablate(bool on) {
 bool Model::ablating() const {
     return !p_->abl_on.empty() && p_->abl_on[(size_t) (p_->sqs.empty() ? 0 : p_->sq_bound)] != 0;
 }
+std::string Model::ablate_identity() const {
+    if (p_->abl_on.empty()) return {};
+    return ablate::direction_identity(p_->abl_dir, p_->abl_scale);
+}
 int Model::seq_bound() const { return p_->sq_bound; }
 int64_t Model::seq_pos(int s) const { return p_->seq_pos(s); }
 const std::vector<int32_t>& Model::seq_tokens(int s) const { return p_->seq_tokens(s); }

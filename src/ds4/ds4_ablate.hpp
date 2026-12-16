@@ -188,4 +188,28 @@ inline bool load_direction(const std::string& path, int layer, int n_layer, floa
     }
 }
 
+/// Projection key for a loaded direction and scale: FNV-1a 64-bit hash over the unit direction floats and scale
+/// ("ablate:<16 hex>"), or "" when empty/non-positive. Normalizes -0.0f to +0.0f so adapter and control-vector forms
+/// hash identically.
+inline std::string direction_identity(const std::vector<float>& r, float scale) {
+    if (r.empty() || !std::isfinite(scale) || !(scale > 0.0f)) return {};
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto mix = [&h](const void* q, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(q);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 0x100000001b3ull;
+        }
+    };
+    for (float v : r) {
+        const float x = v == 0.0f ? 0.0f : v;
+        mix(&x, sizeof x);
+    }
+    const float sc = scale == 0.0f ? 0.0f : scale;
+    mix(&sc, sizeof sc);
+    char s[40];
+    std::snprintf(s, sizeof s, "ablate:%016llx", (unsigned long long) h);
+    return s;
+}
+
 }  // namespace maya::ds4::ablate

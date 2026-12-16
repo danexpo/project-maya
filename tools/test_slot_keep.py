@@ -44,5 +44,40 @@ class EngineEnv(unittest.TestCase):
         self.assertNotIn("MAYA_DS4_SLOT_GB", SK.engine_env({}, False, "/tmp/slots", None))
 
 
+class MetaFormat(unittest.TestCase):
+    def _write_meta(self, path: Path, magic: int, abl: str | None) -> None:
+        import struct
+        ident = b"maya-ds4-test"
+        toks = [1, 2, 3, 4]
+        cks = [2]
+        pics = [(1, 0x1234)]
+        buf = bytearray()
+        buf += struct.pack("<QQ", magic, len(ident)) + ident
+        buf += struct.pack("<QQ", 4096, len(toks))
+        buf += struct.pack("<4i", *toks)
+        buf += struct.pack("<Q", len(cks)) + struct.pack("<q", *cks)
+        buf += struct.pack("<Q", len(pics))
+        for st, h in pics:
+            buf += struct.pack("<qQ", st, h)
+        if abl is not None:
+            ab = abl.encode("ascii")
+            buf += struct.pack("<Q", len(ab)) + ab
+        buf += struct.pack("<Q", magic)
+        path.write_bytes(buf)
+
+    def test_reads_ds4meta4_and_legacy_ds4meta3(self):
+        import slot_image_test as SI
+        with tempfile.TemporaryDirectory() as d:
+            p4 = Path(d) / "slot-4.meta"
+            self._write_meta(p4, SK.META_MAGIC, "ablate:0123456789abcdef")
+            self.assertEqual(SK.meta_read(str(p4)), ([1, 2, 3, 4], "ablate:0123456789abcdef"))
+            self.assertEqual(SI.meta_pics(str(p4)), [(1, 0x1234)])
+
+            p3 = Path(d) / "slot-3.meta"
+            self._write_meta(p3, SK.META_MAGIC_V3, None)
+            self.assertEqual(SK.meta_read(str(p3)), ([1, 2, 3, 4], ""))
+            self.assertEqual(SI.meta_pics(str(p3)), [(1, 0x1234)])
+
+
 if __name__ == "__main__":
     unittest.main()

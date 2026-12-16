@@ -224,6 +224,22 @@ int main() {
               "a negative abliterate.scale: refused");
     }
 
+    std::printf("direction_identity\n");
+    {
+        using maya::ds4::ablate::direction_identity;
+        check(direction_identity({}, 1.0f).empty(), "empty direction: empty identity");
+        check(direction_identity({1.0f, 0.0f}, 0.0f).empty(), "zero scale: empty identity");
+        check(direction_identity({1.0f, 0.0f}, -1.0f).empty(), "negative scale: empty identity");
+        const std::string id1 = direction_identity({1.0f, 0.0f, -0.5f}, 1.38f);
+        const std::string id2 = direction_identity({1.0f, -0.0f, -0.5f}, 1.38f);
+        const std::string id3 = direction_identity({1.0f, 0.0f, -0.5f}, 1.00f);
+        const std::string id4 = direction_identity({1.0f, 0.0f, 0.5f}, 1.38f);
+        check(id1.rfind("ablate:", 0) == 0 && id1.size() == 23, "identity format is ablate:<16 hex>");
+        check(id1 == id2, "-0.0f and +0.0f produce the same identity");
+        check(id1 != id3, "different scale produces a different identity");
+        check(id1 != id4, "different direction produces a different identity");
+    }
+
     for (const auto& p : made) {
         std::error_code ec;
         std::filesystem::remove(p, ec);
