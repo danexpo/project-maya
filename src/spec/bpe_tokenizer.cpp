@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <climits>
 #include <cstring>
 #include <filesystem>
@@ -29,7 +30,10 @@ void append_utf8(uint32_t cp, std::string& out) {
     }
 }
 
-// Decode one UTF-8 codepoint starting at s[i], advancing i. Invalid bytes advance by 1.
+inline bool is_utf8_cont(unsigned char c) { return (c & 0xC0u) == 0x80u; }
+
+// Decode one UTF-8 codepoint starting at s[i], advancing i.
+// Validates continuation bytes, overlong encodings, surrogate exclusion, and <= 0x10FFFF; invalid bytes advance by 1.
 uint32_t next_cp(const std::string& s, size_t& i) {
     const unsigned char c0 = (unsigned char) s[i];
     if (c0 < 0x80u) {
@@ -37,21 +41,36 @@ uint32_t next_cp(const std::string& s, size_t& i) {
         return c0;
     }
     if ((c0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
-        const uint32_t cp = ((uint32_t) (c0 & 0x1Fu) << 6) | ((unsigned char) s[i + 1] & 0x3Fu);
-        i += 2;
-        return cp;
-    }
-    if ((c0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
-        const uint32_t cp = ((uint32_t) (c0 & 0x0Fu) << 12) | (((unsigned char) s[i + 1] & 0x3Fu) << 6) |
-                            ((unsigned char) s[i + 2] & 0x3Fu);
-        i += 3;
-        return cp;
-    }
-    if ((c0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
-        const uint32_t cp = ((uint32_t) (c0 & 0x07u) << 18) | (((unsigned char) s[i + 1] & 0x3Fu) << 12) |
-                            (((unsigned char) s[i + 2] & 0x3Fu) << 6) | ((unsigned char) s[i + 3] & 0x3Fu);
-        i += 4;
-        return cp;
+        const unsigned char c1 = (unsigned char) s[i + 1];
+        if (is_utf8_cont(c1)) {
+            const uint32_t cp = ((uint32_t) (c0 & 0x1Fu) << 6) | (c1 & 0x3Fu);
+            if (cp >= 0x80u) {
+                i += 2;
+                return cp;
+            }
+        }
+    } else if ((c0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+        const unsigned char c1 = (unsigned char) s[i + 1];
+        const unsigned char c2 = (unsigned char) s[i + 2];
+        if (is_utf8_cont(c1) && is_utf8_cont(c2)) {
+            const uint32_t cp = ((uint32_t) (c0 & 0x0Fu) << 12) | ((uint32_t) (c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+            if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                i += 3;
+                return cp;
+            }
+        }
+    } else if ((c0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+        const unsigned char c1 = (unsigned char) s[i + 1];
+        const unsigned char c2 = (unsigned char) s[i + 2];
+        const unsigned char c3 = (unsigned char) s[i + 3];
+        if (is_utf8_cont(c1) && is_utf8_cont(c2) && is_utf8_cont(c3)) {
+            const uint32_t cp = ((uint32_t) (c0 & 0x07u) << 18) | ((uint32_t) (c1 & 0x3Fu) << 12) |
+                                ((uint32_t) (c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                i += 4;
+                return cp;
+            }
+        }
     }
     ++i;
     return c0;
@@ -97,8 +116,10 @@ bool parse_json_string(const std::string& s, size_t& i, std::string& out) {
     ++i;
     out.clear();
     while (i < s.size()) {
+        const unsigned char uc = (unsigned char) s[i];
         const char c = s[i++];
         if (c == '"') return true;
+        if (uc < 0x20u) return false;
         if (c != '\\') {
             out.push_back(c);
             continue;
@@ -117,20 +138,20 @@ bool parse_json_string(const std::string& s, size_t& i, std::string& out) {
             case 'u': {
                 uint32_t cp = 0;
                 if (!parse_hex4(s, i, cp)) return false;
-                if (cp >= 0xD800u && cp <= 0xDBFFu && i + 2 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                if (cp >= 0xDC00u && cp <= 0xDFFFu) return false;   // lone low surrogate
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (i + 2 > s.size() || s[i] != '\\' || s[i + 1] != 'u') return false;
                     size_t j = i + 2;
                     uint32_t lo = 0;
-                    if (parse_hex4(s, j, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                        i = j;
-                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                    }
+                    if (!parse_hex4(s, j, lo) || lo < 0xDC00u || lo > 0xDFFFu) return false;
+                    i = j;
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
                 }
                 append_utf8(cp, out);
                 break;
             }
             default:
-                out.push_back(e);
-                break;
+                return false;
         }
     }
     return false;
@@ -143,19 +164,22 @@ void skip_ws(const std::string& s, size_t& i) {
 bool parse_json_int(const std::string& s, size_t& i, int64_t& out) {
     skip_ws(s, i);
     if (i >= s.size()) return false;
-    bool neg = false;
-    if (s[i] == '-') { neg = true; ++i; }
+    const size_t start = i;
+    if (s[i] == '-') ++i;
     if (i >= s.size() || !std::isdigit((unsigned char) s[i])) return false;
+    while (i < s.size() && std::isdigit((unsigned char) s[i])) ++i;
     int64_t v = 0;
-    while (i < s.size() && std::isdigit((unsigned char) s[i])) {
-        v = v * 10 + (s[i++] - '0');
-    }
-    out = neg ? -v : v;
+    const auto res = std::from_chars(s.data() + start, s.data() + i, v);
+    if (res.ec != std::errc() || res.ptr != s.data() + i) return false;
+    out = v;
     return true;
 }
 
-// Character classification helpers matching DEEPSEEK3_PATTERNS on ASCII + common Unicode.
-inline bool is_ascii_digit(uint32_t cp) { return cp >= '0' && cp <= '9'; }
+// Character classification helpers matching DEEPSEEK3_PATTERNS on ASCII + Unicode.
+inline bool is_digit_cp(uint32_t cp) {
+    return (cp >= '0' && cp <= '9') || (cp >= 0xFF10u && cp <= 0xFF19u) ||
+           (cp >= 0x0660u && cp <= 0x0669u) || (cp >= 0x06F0u && cp <= 0x06F9u);
+}
 inline bool is_ascii_alpha(uint32_t cp) { return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z'); }
 inline bool is_ascii_punct_alt1(uint32_t cp) {
     return (cp >= '!' && cp <= '/') || (cp >= ':' && cp <= '@') || (cp >= '[' && cp <= '`') ||
@@ -166,25 +190,42 @@ inline bool is_cjk_kana(uint32_t cp) {
            (cp >= 0x30A0u && cp <= 0x30FFu);
 }
 inline bool is_ws_cp(uint32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v' || cp == 0x00A0u;
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v' || cp == 0x00A0u ||
+           cp == 0x3000u;
+}
+inline bool is_mark_cp(uint32_t cp) {
+    return (cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+           (cp >= 0x1DC0u && cp <= 0x1DFFu) || (cp >= 0x20D0u && cp <= 0x20FFu) ||
+           (cp >= 0xFE20u && cp <= 0xFE2Fu);
 }
 inline bool is_letter_cp(uint32_t cp) {
     if (is_ascii_alpha(cp)) return true;
     if (cp < 0x80u) return false;
-    // Latin Extended, Greek, Cyrillic, etc. (exclude punctuation/symbol ranges)
     if (cp >= 0x00C0u && cp <= 0x02AFu && cp != 0x00D7u && cp != 0x00F7u) return true;
     if (cp >= 0x0370u && cp <= 0x052Fu) return true;
+    if (cp >= 0x0590u && cp <= 0x05FFu) return true;   // Hebrew
+    if (cp >= 0x0600u && cp <= 0x06FFu && !(cp >= 0x0660u && cp <= 0x0669u) && !(cp >= 0x06F0u && cp <= 0x06F9u))
+        return true;                                    // Arabic
+    if (cp >= 0x0750u && cp <= 0x077Fu) return true;
+    if (cp >= 0x08A0u && cp <= 0x08FFu) return true;
+    if (cp >= 0x0900u && cp <= 0x0D7Fu) return true;   // Indic
+    if (cp >= 0x0E00u && cp <= 0x0E7Fu) return true;   // Thai
+    if (cp >= 0x1100u && cp <= 0x11FFu) return true;   // Hangul Jamo
     if (cp >= 0x1E00u && cp <= 0x1FFFu) return true;
+    if (cp >= 0xAC00u && cp <= 0xD7AFu) return true;   // Hangul Syllables
     return false;
 }
+inline bool is_letter_or_mark_cp(uint32_t cp) { return is_letter_cp(cp) || is_mark_cp(cp); }
 inline bool is_punct_or_sym_cp(uint32_t cp) {
     if (is_ascii_punct_alt1(cp)) return true;
     if (cp < 0x80u) return false;
+    if (is_digit_cp(cp) || is_ws_cp(cp)) return false;
     if (cp == 0x00D7u || cp == 0x00F7u) return true;
     if (cp >= 0x00A1u && cp <= 0x00BFu) return true;
-    if (cp >= 0x2000u && cp <= 0x2BFFu) return true;
-    if (cp >= 0x3000u && cp <= 0x303Fu) return true;
-    if (cp >= 0xFF00u && cp <= 0xFFEFu) return true;
+    if (cp >= 0x2000u && cp <= 0x2BFFu && !(cp >= 0x20D0u && cp <= 0x20FFu)) return true;
+    if (cp >= 0x3001u && cp <= 0x303Fu) return true;
+    if (cp >= 0xFF01u && cp <= 0xFFEFu) return true;
+    if (cp >= 0x1F000u && cp <= 0x1FAFFu) return true;   // Emoji & symbols
     return false;
 }
 
@@ -231,17 +272,17 @@ void split_stage3(const std::string& seg, std::vector<std::string>& pieces) {
         }
 
         // Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
-        if (is_letter_cp(c0)) {
+        if (is_letter_or_mark_cp(c0)) {
             size_t j = i + 1;
-            while (j < n && is_letter_cp(cps[j].cp)) ++j;
+            while (j < n && is_letter_or_mark_cp(cps[j].cp)) ++j;
             emit(i, j);
             i = j;
             continue;
         }
         if (c0 != '\r' && c0 != '\n' && !is_letter_cp(c0) && !is_punct_or_sym_cp(c0) &&
-            i + 1 < n && is_letter_cp(cps[i + 1].cp)) {
+            i + 1 < n && is_letter_or_mark_cp(cps[i + 1].cp)) {
             size_t j = i + 2;
-            while (j < n && is_letter_cp(cps[j].cp)) ++j;
+            while (j < n && is_letter_or_mark_cp(cps[j].cp)) ++j;
             emit(i, j);
             i = j;
             continue;
@@ -290,29 +331,37 @@ void split_stage3(const std::string& seg, std::vector<std::string>& pieces) {
 
 // Complete 3-stage Isolated pre-tokenizer matching DEEPSEEK3_PATTERNS.
 std::vector<std::string> pretokenize_deepseek3(const std::string& text) {
-    // Stage 1: isolate \p{N}{1,3}
     struct Seg {
         std::string text;
         bool locked;
     };
+    // Stage 1: isolate \p{N}{1,3}
     std::vector<Seg> s1;
     {
-        size_t i = 0;
-        const size_t n = text.size();
-        size_t plain_start = 0;
-        while (i < n) {
-            if (text[i] >= '0' && text[i] <= '9') {
-                if (i > plain_start) s1.push_back({text.substr(plain_start, i - plain_start), false});
+        const auto cps = decode_cps(text);
+        size_t i = 0, plain_start = 0;
+        while (i < cps.size()) {
+            if (is_digit_cp(cps[i].cp)) {
+                if (i > plain_start) {
+                    const size_t o0 = cps[plain_start].off;
+                    const size_t o1 = cps[i - 1].off + cps[i - 1].len;
+                    s1.push_back({text.substr(o0, o1 - o0), false});
+                }
                 size_t j = i;
-                while (j < n && text[j] >= '0' && text[j] <= '9' && (j - i) < 3) ++j;
-                s1.push_back({text.substr(i, j - i), true});
+                while (j < cps.size() && is_digit_cp(cps[j].cp) && (j - i) < 3) ++j;
+                const size_t o0 = cps[i].off;
+                const size_t o1 = cps[j - 1].off + cps[j - 1].len;
+                s1.push_back({text.substr(o0, o1 - o0), true});
                 i = j;
                 plain_start = i;
             } else {
                 ++i;
             }
         }
-        if (plain_start < n) s1.push_back({text.substr(plain_start), false});
+        if (plain_start < cps.size()) {
+            const size_t o0 = cps[plain_start].off;
+            s1.push_back({text.substr(o0), false});
+        }
     }
 
     // Stage 2: isolate CJK/kana runs in unlocked segments
@@ -375,8 +424,9 @@ bool BpeTokenizer::load(const std::string& tok_dir, std::string& err) {
     token_to_id_.clear();
     merges_.clear();
 
+    std::string tmp_byte_to_sym[256];
     std::unordered_map<uint32_t, uint8_t> cp_to_byte;
-    build_gpt2_byte_tables(byte_to_sym_, cp_to_byte);
+    build_gpt2_byte_tables(tmp_byte_to_sym, cp_to_byte);
 
     const fs::path vpath = fs::path(tok_dir) / "vocab.json";
     const fs::path mpath = fs::path(tok_dir) / "merges.txt";
@@ -405,9 +455,14 @@ bool BpeTokenizer::load(const std::string& tok_dir, std::string& err) {
         return false;
     }
     ++i;
+    bool closed = false;
     while (i < vraw.size()) {
         skip_ws(vraw, i);
-        if (i < vraw.size() && vraw[i] == '}') break;
+        if (i < vraw.size() && vraw[i] == '}') {
+            ++i;
+            closed = true;
+            break;
+        }
         std::string key;
         if (!parse_json_string(vraw, i, key)) {
             err = "bpe_tokenizer: malformed string in vocab.json";
@@ -431,24 +486,30 @@ bool BpeTokenizer::load(const std::string& tok_dir, std::string& err) {
         if (i < vraw.size() && vraw[i] == ',') {
             ++i;
         } else if (i < vraw.size() && vraw[i] == '}') {
+            ++i;
+            closed = true;
             break;
         } else {
             err = "bpe_tokenizer: expected ',' or '}' in vocab.json";
             return false;
         }
     }
-    if (max_id < 0) {
-        err = "bpe_tokenizer: empty vocab.json";
+    skip_ws(vraw, i);
+    if (!closed || i != vraw.size() || max_id < 0) {
+        err = "bpe_tokenizer: empty or truncated vocab.json";
         return false;
     }
 
     const size_t n_vocab = (size_t) max_id + 1;
-    id_to_piece_.assign(n_vocab, {});
-    id_is_special_.assign(n_vocab, 0);
-    token_to_id_.reserve(entries.size() * 2);
+    std::vector<std::string> tmp_id_to_piece(n_vocab);
+    std::vector<uint8_t> tmp_id_is_special(n_vocab, 0);
+    std::vector<uint8_t> seen_id(n_vocab, 0);
+    std::unordered_map<std::string, int32_t> tmp_token_to_id;
+    tmp_token_to_id.reserve(entries.size() * 2);
 
     // Optional token_type.json: array of ints (3 = control/special, 4 = user-defined special).
-    if (fs::is_regular_file(tpath)) {
+    std::error_code ec;
+    if (fs::is_regular_file(tpath, ec) && !ec) {
         std::ifstream tf(tpath, std::ios::binary);
         if (tf) {
             std::ostringstream ss;
@@ -464,7 +525,7 @@ bool BpeTokenizer::load(const std::string& tok_dir, std::string& err) {
                     if (ti < traw.size() && traw[ti] == ']') break;
                     int64_t tt = 1;
                     if (!parse_json_int(traw, ti, tt)) break;
-                    if (tt == 3 || tt == 4) id_is_special_[idx] = 1;
+                    if (tt == 3 || tt == 4) tmp_id_is_special[idx] = 1;
                     ++idx;
                     skip_ws(traw, ti);
                     if (ti < traw.size() && traw[ti] == ',') ++ti;
@@ -474,8 +535,12 @@ bool BpeTokenizer::load(const std::string& tok_dir, std::string& err) {
     }
 
     for (auto& [sym, id] : entries) {
-        token_to_id_.emplace(sym, id);
-        if (!id_is_special_[(size_t) id]) {
+        if (seen_id[(size_t) id]) {
+            err = "bpe_tokenizer: duplicate token id in vocab.json";
+            return false;
+        }
+        seen_id[(size_t) id] = 1;
+        if (!tmp_id_is_special[(size_t) id]) {
             std::string raw;
             raw.reserve(sym.size());
             bool all_mapped = true;
@@ -491,15 +556,20 @@ bool BpeTokenizer::load(const std::string& tok_dir, std::string& err) {
                 }
             }
             if (all_mapped) {
-                id_to_piece_[(size_t) id] = std::move(raw);
+                tmp_id_to_piece[(size_t) id] = std::move(raw);
+                if (!tmp_token_to_id.emplace(sym, id).second) {
+                    err = "bpe_tokenizer: duplicate token key in vocab.json";
+                    return false;
+                }
             } else {
                 // Non-byte-mapped token (e.g. special marker without token_type.json)
-                id_is_special_[(size_t) id] = 1;
+                tmp_id_is_special[(size_t) id] = 1;
             }
         }
     }
 
     // 2. Parse merges.txt: "<left> <right>\n"
+    std::unordered_map<std::string, int32_t> tmp_merges;
     {
         std::ifstream mf(mpath);
         if (!mf) {
@@ -508,17 +578,27 @@ bool BpeTokenizer::load(const std::string& tok_dir, std::string& err) {
         }
         std::string line;
         int32_t rank = 0;
-        merges_.reserve(262144);
+        tmp_merges.reserve(262144);
         while (std::getline(mf, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             if (rank == 0 && line.rfind("#version", 0) == 0) continue;
             const size_t sp = line.find(' ');
-            if (sp == std::string::npos || sp == 0 || sp + 1 >= line.size()) continue;
-            merges_.emplace(merge_key(line.substr(0, sp), line.substr(sp + 1)), rank++);
+            if (sp == std::string::npos || sp == 0 || sp + 1 >= line.size() ||
+                line.find(' ', sp + 1) != std::string::npos) {
+                err = "bpe_tokenizer: malformed merge line in merges.txt";
+                return false;
+            }
+            tmp_merges.emplace(merge_key(line.substr(0, sp), line.substr(sp + 1)), rank++);
         }
     }
 
+    // Publish atomically only after all files succeed
+    for (int b = 0; b < 256; ++b) byte_to_sym_[b] = std::move(tmp_byte_to_sym[b]);
+    id_to_piece_ = std::move(tmp_id_to_piece);
+    id_is_special_ = std::move(tmp_id_is_special);
+    token_to_id_ = std::move(tmp_token_to_id);
+    merges_ = std::move(tmp_merges);
     return true;
 }
 
@@ -567,9 +647,12 @@ void BpeTokenizer::encode_piece(const std::string& piece, std::vector<int32_t>& 
         if (it != token_to_id_.end()) {
             out.push_back(it->second);
         } else {
-            // Fallback byte-by-byte
-            for (unsigned char b : s) {
-                auto bit = token_to_id_.find(byte_to_sym_[b]);
+            // Fallback symbol-by-symbol (s is already in GPT-2 byte-mapped UTF-8 symbol space)
+            size_t p = 0;
+            while (p < s.size()) {
+                const size_t p0 = p;
+                next_cp(s, p);
+                auto bit = token_to_id_.find(s.substr(p0, p - p0));
                 if (bit != token_to_id_.end()) out.push_back(bit->second);
             }
         }

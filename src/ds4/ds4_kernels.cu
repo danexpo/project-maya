@@ -2173,8 +2173,9 @@ __global__ void __launch_bounds__(kThreads) index_score_sdot4_kernel(
         const float4 v = *(const float4*) (q + ((size_t) t * heads + h) * HD + b * 32 + lane8 * 4);
         float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
         for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o));
-        const bool nz = a >= 1.17549435e-38f;
-        const int e = nz ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 126 : 0;
+        const bool nz = isfinite(a) && a >= 1.17549435e-38f;
+        const int e_raw = nz ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 126 : 0;
+        const int e = max(-122, min(128, e_raw));
         const float sc = __int_as_float((127 + 4 - e) << 23);
         const uint32_t b0 = (uint8_t) (int8_t) __float2int_rn(v.x * sc);
         const uint32_t b1 = (uint8_t) (int8_t) __float2int_rn(v.y * sc);
@@ -3420,7 +3421,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     }
 }
 
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
 // ---------------------------------------------------------------- sparse attention with RDNA2 v_dot2_f32_f16
 // Opt-in via DS4_HIP_ATTN_DOT2=1 (prefill / packed path) or =2 (also decode / few-query path).
 // Stages each 16-row tile ONCE into LDS as FP16 scaled by 2^-4 (same range contract as sparse_attn_v7_kernel),
@@ -3429,8 +3430,20 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
 using ds4_f16x2_v = _Float16 __attribute__((ext_vector_type(2)));
 
 __device__ __forceinline__ float ds4_fdot2_u32(uint32_t a, uint32_t b, float acc) {
-    return __builtin_amdgcn_fdot2(*reinterpret_cast<const ds4_f16x2_v*>(&a),
-                                  *reinterpret_cast<const ds4_f16x2_v*>(&b), acc, false);
+#if defined(__gfx906__) || defined(__gfx1011__) || defined(__gfx1012__) || defined(__gfx1030__) || \
+    defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1034__) || defined(__GFX11__) || defined(__GFX12__)
+    ds4_f16x2_v va, vb;
+    __builtin_memcpy(&va, &a, 4);
+    __builtin_memcpy(&vb, &b, 4);
+    return __builtin_amdgcn_fdot2(va, vb, acc, false);
+#else
+    __half2 ha, hb;
+    __builtin_memcpy(&ha, &a, 4);
+    __builtin_memcpy(&hb, &b, 4);
+    const float2 fa = __half22float2(ha);
+    const float2 fb = __half22float2(hb);
+    return fmaf(fa.y, fb.y, fmaf(fa.x, fb.x, acc));
+#endif
 }
 __device__ __forceinline__ uint32_t ds4_pack_f16x2(float a, float b) {
     const __half2 h = __floats2half2_rn(a, b);
@@ -3528,10 +3541,10 @@ __global__ void __launch_bounds__(512) sparse_attn_dot2_wide_kernel(const float*
         }
         a0 = warp_max(a0);
         a1 = warp_max(a1);
-        const int e0 = a0 > 0.0f ? (int) ((__float_as_uint(a0) >> 23) & 0xffu) - 127 : 0;
-        const int e1 = a1 > 0.0f ? (int) ((__float_as_uint(a1) >> 23) & 0xffu) - 127 : 0;
-        const float up0 = ldexpf(1.0f, 12 - e0);
-        const float up1 = ldexpf(1.0f, 12 - e1);
+        const int e0 = (isfinite(a0) && a0 > 0.0f) ? (int) ((__float_as_uint(a0) >> 23) & 0xffu) - 127 : 0;
+        const int e1 = (isfinite(a1) && a1 > 0.0f) ? (int) ((__float_as_uint(a1) >> 23) & 0xffu) - 127 : 0;
+        const float up0 = ldexpf(1.0f, max(-120, min(120, 12 - e0)));
+        const float up1 = ldexpf(1.0f, max(-120, min(120, 12 - e1)));
         q_scale_out0 = scale / (up0 * kDot2RowScale);
         q_scale_out1 = scale / (up1 * kDot2RowScale);
 #pragma unroll
@@ -3541,17 +3554,26 @@ __global__ void __launch_bounds__(512) sparse_attn_dot2_wide_kernel(const float*
         }
     }
 
+    const int gbase = (tid >> 8) * 16;
+    const int c = (tid & 255) * 2;
+    const int sr = tid >> 5, sg = tid & 31;
+    const int total = n_win + n_sel;
+    if (total <= 0) {
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            float* ov = out + ((size_t) t * heads + hb + gbase + g) * d;
+            ov[c] = 0.0f;
+            ov[c + 1] = 0.0f;
+        }
+        return;
+    }
     if (tid < G) {
-        m_run_s[tid] = -1e30f;
+        m_run_s[tid] = -INFINITY;
         den_s[tid] = 0.0f;
     }
     float o0[16], o1[16];
 #pragma unroll
     for (int g = 0; g < 16; ++g) o0[g] = o1[g] = 0.0f;
-    const int gbase = (tid >> 8) * 16;
-    const int c = (tid & 255) * 2;
-    const int sr = tid >> 5, sg = tid & 31;
-    const int total = n_win + n_sel;
 
     for (int t0 = 0; t0 < total; t0 += kStage) {
         const int nt = min(kStage, total - t0);
@@ -3601,6 +3623,7 @@ __global__ void __launch_bounds__(512) sparse_attn_dot2_wide_kernel(const float*
             }
         }
 
+        __syncwarp();
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int h = 2 * wp + u;
@@ -3608,7 +3631,7 @@ __global__ void __launch_bounds__(512) sparse_attn_dot2_wide_kernel(const float*
             const float m = warp_max(val);
             const float m_old = m_run_s[h];
             const float m_new = fmaxf(m_old, m);
-            const float p = lane < nt ? expf(val - m_new) : 0.0f;
+            const float p = (lane < nt && isfinite(val) && isfinite(m_new)) ? expf(val - m_new) : 0.0f;
             const float s = warp_sum(p);
             const float ps = p * kDot2PScale;
             const float ps_odd = __shfl_down(ps, 1);
@@ -3616,7 +3639,7 @@ __global__ void __launch_bounds__(512) sparse_attn_dot2_wide_kernel(const float*
                 p_h2[h][lane >> 1] = ds4_pack_f16x2(ps, ps_odd);
             }
             if (lane == 0) {
-                const float ts = expf(m_old - m_new);
+                const float ts = (isfinite(m_old) && isfinite(m_new)) ? expf(m_old - m_new) : 0.0f;
                 tile_scale_s[h] = ts;
                 den_s[h] = den_s[h] * ts + s;
                 m_run_s[h] = m_new;
@@ -3647,13 +3670,20 @@ __global__ void __launch_bounds__(512) sparse_attn_dot2_wide_kernel(const float*
         __syncthreads();
     }
 
+    constexpr float kInvDot2Scale = 1.0f / (kDot2RowScale * kDot2PScale);
 #pragma unroll
     for (int g = 0; g < 16; ++g) {
         const int h = gbase + g;
-        const float inv_den = 1.0f / ((den_s[h] + expf(sink[hb + h] - m_run_s[h])) * (kDot2RowScale * kDot2PScale));
+        const float m = m_run_s[h];
+        const float sk = sink[hb + h];
+        const float m_all = fmaxf(m, sk);
+        const float w_kv = (isfinite(m) && isfinite(m_all)) ? expf(m - m_all) : 0.0f;
+        const float w_sk = (isfinite(sk) && isfinite(m_all)) ? expf(sk - m_all) : 0.0f;
+        const float den = den_s[h] * w_kv + w_sk;
+        const float norm = (den > 0.0f && isfinite(den)) ? (w_kv / den) : 0.0f;
         float* ov = out + ((size_t) t * heads + hb + h) * d;
-        ov[c] = o0[g] * inv_den;
-        ov[c + 1] = o1[g] * inv_den;
+        ov[c] = (o0[g] * kInvDot2Scale) * norm;
+        ov[c + 1] = (o1[g] * kInvDot2Scale) * norm;
     }
 }
 
@@ -3699,23 +3729,32 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_dot2_kernel(const float*
             a = fmaxf(a, fabsf(qr[x]));
         }
         a = warp_max(a);
-        const int e = a > 0.0f ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
-        const float up = ldexpf(1.0f, 12 - e);
+        const int e = (isfinite(a) && a > 0.0f) ? (int) ((__float_as_uint(a) >> 23) & 0xffu) - 127 : 0;
+        const float up = ldexpf(1.0f, max(-120, min(120, 12 - e)));
         q_scale_out = scale / (up * kDot2RowScale);
 #pragma unroll
         for (int i = 0; i < 8; ++i) qh[i] = ds4_pack_f16x2(qr[2 * i] * up, qr[2 * i + 1] * up);
     }
 
+    const int c = threadIdx.x * 2;
+    const int sr = threadIdx.x >> 4, part = threadIdx.x & 15;
+    const int total = n_win + n_sel;
+    if (total <= 0) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            float* ov = out + ((size_t) t * heads + hb + g) * d;
+            ov[c] = 0.0f;
+            ov[c + 1] = 0.0f;
+        }
+        return;
+    }
     if (threadIdx.x < G) {
-        m_run_s[threadIdx.x] = -1e30f;
+        m_run_s[threadIdx.x] = -INFINITY;
         den_s[threadIdx.x] = 0.0f;
     }
     float o0[G], o1[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) o0[g] = o1[g] = 0.0f;
-    const int c = threadIdx.x * 2;
-    const int sr = threadIdx.x >> 4, part = threadIdx.x & 15;
-    const int total = n_win + n_sel;
 
     for (int t0 = 0; t0 < total; t0 += kStage) {
         const int nt = min(kStage, total - t0);
@@ -3761,13 +3800,14 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_dot2_kernel(const float*
             if (lane == 0) sc[gw][r] = s * q_scale_out;
         }
         if constexpr (G < 8) __syncthreads();
+        else __syncwarp();
 
         if (wp < G) {
             const float val = lane < nt ? sc[wp][lane] : -INFINITY;
             const float m = warp_max(val);
             const float m_old = m_run_s[wp];
             const float m_new = fmaxf(m_old, m);
-            const float p = lane < nt ? expf(val - m_new) : 0.0f;
+            const float p = (lane < nt && isfinite(val) && isfinite(m_new)) ? expf(val - m_new) : 0.0f;
             const float s = warp_sum(p);
             const float ps = p * kDot2PScale;
             const float ps_odd = __shfl_down(ps, 1);
@@ -3775,7 +3815,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_dot2_kernel(const float*
                 p_h2[wp][lane >> 1] = ds4_pack_f16x2(ps, ps_odd);
             }
             if (lane == 0) {
-                const float ts = expf(m_old - m_new);
+                const float ts = (isfinite(m_old) && isfinite(m_new)) ? expf(m_old - m_new) : 0.0f;
                 tile_scale_s[wp] = ts;
                 den_s[wp] = den_s[wp] * ts + s;
                 m_run_s[wp] = m_new;
@@ -3806,12 +3846,19 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_dot2_kernel(const float*
         __syncthreads();
     }
 
+    constexpr float kInvDot2Scale = 1.0f / (kDot2RowScale * kDot2PScale);
 #pragma unroll
     for (int g = 0; g < G; ++g) {
-        const float inv_den = 1.0f / ((den_s[g] + expf(sink[hb + g] - m_run_s[g])) * (kDot2RowScale * kDot2PScale));
+        const float m = m_run_s[g];
+        const float sk = sink[hb + g];
+        const float m_all = fmaxf(m, sk);
+        const float w_kv = (isfinite(m) && isfinite(m_all)) ? expf(m - m_all) : 0.0f;
+        const float w_sk = (isfinite(sk) && isfinite(m_all)) ? expf(sk - m_all) : 0.0f;
+        const float den = den_s[g] * w_kv + w_sk;
+        const float norm = (den > 0.0f && isfinite(den)) ? (w_kv / den) : 0.0f;
         float* ov = out + ((size_t) t * heads + hb + g) * d;
-        ov[c] = o0[g] * inv_den;
-        ov[c + 1] = o1[g] * inv_den;
+        ov[c] = (o0[g] * kInvDot2Scale) * norm;
+        ov[c + 1] = (o1[g] * kInvDot2Scale) * norm;
     }
 }
 #endif
@@ -8689,15 +8736,11 @@ static bool attn_mma_now() {
 static bool attn_scr_fits(int T, int sel_stride, const AttnScratch* scr) {
     return scr != nullptr && scr->rows != nullptr && T <= scr->max_t && sel_stride <= scr->cap;
 }
-bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
-    return T <= kAttnScratchT && attn_scr_fits(T, sel_stride, scr);
-}
-
 bool sparse_attn_wmma_ready(int heads, int d) {
     return d == 512 && heads > 0 && (heads % 16) == 0 && attn_wmma_now();
 }
 
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
 static int attn_dot2_mode() {
     static const int mode = [] {
         const char* e = std::getenv("DS4_HIP_ATTN_DOT2");
@@ -8705,7 +8748,35 @@ static int attn_dot2_mode() {
     }();
     return mode;
 }
+static bool attn_dot2_ok() {
+    if (attn_dot2_mode() < 1) return false;
+    static std::atomic<uint64_t> checked{0}, cap{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    const uint64_t bit = 1ull << (dev & 63);
+    if (!(checked.load(std::memory_order_relaxed) & bit)) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 &&
+            (std::strncmp(p.gcnArchName, "gfx103", 6) == 0 || std::strncmp(p.gcnArchName, "gfx1011", 7) == 0 ||
+             std::strncmp(p.gcnArchName, "gfx1012", 7) == 0 || std::strncmp(p.gcnArchName, "gfx11", 5) == 0 ||
+             std::strncmp(p.gcnArchName, "gfx12", 5) == 0)) {
+            if (!(cap.fetch_or(bit) & bit)) {
+                std::fprintf(stderr, "ds4: GPU%d (%s) sparse attention on v_dot2_f32_f16 (DS4_HIP_ATTN_DOT2=%d)\n", dev,
+                             p.gcnArchName, attn_dot2_mode());
+            }
+        }
+        checked.fetch_or(bit);
+    }
+    return (cap.load(std::memory_order_relaxed) & bit) != 0;
+}
 #endif
+
+bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+    if (attn_dot2_mode() >= 2 && attn_dot2_ok()) return false;
+#endif
+    return T <= kAttnScratchT && attn_scr_fits(T, sel_stride, scr);
+}
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done,
@@ -8779,16 +8850,8 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
             return;
         }
 #endif
-#if defined(MAYA_USE_HIP)
-        if (attn_dot2_mode() >= 1) {
-            static std::atomic<uint64_t> said{0};
-            int dev = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess && !(said.fetch_or(1ull << (dev & 63)) & (1ull << (dev & 63)))) {
-                cudaDeviceProp p{};
-                cudaGetDeviceProperties(&p, dev);
-                std::fprintf(stderr, "ds4: GPU%d (%s) prompt attention on v_dot2_f32_f16 (DS4_HIP_ATTN_DOT2=%d)\n", dev,
-                             p.gcnArchName, attn_dot2_mode());
-            }
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+        if (attn_dot2_mode() >= 1 && attn_dot2_ok()) {
             const uint8_t* c = (const uint8_t*) ckv;
             if (heads % 32 == 0 && (heads / 32) * T >= sm_count()) {
                 pdl_launch(sparse_attn_dot2_wide_kernel, dim3(heads / 32, T), 512, 0, s, q, win, c, sel, sel_stride, a,
@@ -8811,8 +8874,8 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     // a few queries (a decode step, a short window): their selected rows decoded once a query into the scratch, then
     // the BF16 rows' kernel itself (heads_per_block -1: this way at any T)
     const bool few =
-#if defined(MAYA_USE_HIP)
-        !(attn_dot2_mode() >= 2 && heads_per_block != -1) &&
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+        !(attn_dot2_mode() >= 2 && attn_dot2_ok() && heads_per_block != -1) &&
 #endif
         (heads_per_block == -1 || (heads_per_block == 0 && T <= kAttnScratchT));   // (0: attn_few)
     if (few && attn_scr_fits(T, sel_stride, scr)) {
@@ -8883,13 +8946,15 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     const dim3 grid(heads / G, T);
     const uint8_t* c = (const uint8_t*) ckv;
 #if defined(MAYA_USE_HIP)
-    if (attn_dot2_mode() >= 2 && heads_per_block == 0) {
+#if !defined(MAYA_HIP_WAVE64)
+    if (attn_dot2_mode() >= 2 && attn_dot2_ok() && heads_per_block == 0) {
         if (G == 8) pdl_launch(sparse_attn_dot2_kernel<8>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
         else if (G == 4) pdl_launch(sparse_attn_dot2_kernel<4>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
         else if (G == 2) pdl_launch(sparse_attn_dot2_kernel<2>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
         else pdl_launch(sparse_attn_dot2_kernel<1>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
         return;
     }
+#endif
     const char* swizzle = std::getenv("DS4_HIP_ATTN_SWIZZLE");
     if (swizzle && std::atoi(swizzle) == 1) {
         if (G == 8) pdl_launch(sparse_attn_packed_kernel<8, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);

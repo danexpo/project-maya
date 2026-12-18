@@ -256,7 +256,7 @@ public:
                int max_n = 0, float conf_min = 0.0f, float cum_min = 0.0f, int min_n = 0);
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err,
-                std::vector<int>* accepted_out = nullptr, int max_out = 0);
+                std::vector<int>* accepted_out = nullptr, int max_out = 0, bool allow_drafts_q = true);
     /// True when DS4_TREE_SPEC is enabled and the last draft() populated high-EV alt branches for verify().
     bool has_tree_draft() const;
     /// Actual verify window size T and whether the last verify() ran as a tree (for accurate cost tracking).

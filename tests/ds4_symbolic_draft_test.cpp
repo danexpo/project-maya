@@ -2,8 +2,11 @@
 #include "maya/spec/symbolic_draft.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1514,7 +1517,74 @@ void test_negative_controls(const mock_bpe_tokenizer & tok) {
         ++passed;
     }
 
+    // N25: sig_add with unrelated statement rewrite using the new param must not trigger
+    {
+        const std::string prompt =
+            "Add `timeout` parameter:\n```cpp\n"
+            "int compute(int a, int b) {\n"
+            "    int total = a + b;\n"
+            "    int scaled = total * 2;\n"
+            "    return scaled;\n"
+            "}\n"
+            "```\n";
+        const std::string out =
+            "```cpp\n"
+            "int compute(int a, int b, int timeout = 5) {\n"
+            "    delete_everything(timeout);\n"
+            "    int scaled = total * 2;\n"
+            "    return scaled;\n"
+            "}\n"
+            "```";
+        const auto r = run_decode_sim(tok, prompt, out);
+        check(r.rounds == 0, "N25 sig_add unrelated rewrite must not trigger");
+        ++passed;
+    }
+
     std::printf("Negative-control tests:    %d/%d passed\n", passed, passed);
+}
+
+void test_bpe_hardening() {
+    namespace fs = std::filesystem;
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path tmp = fs::temp_directory_path() / ("ds4_bpe_hardening_test_" + std::to_string(ts));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // M10: Overflowing integer in vocab.json must be rejected cleanly
+    {
+        std::ofstream(tmp / "vocab.json") << R"({"a": 18446744073709551617})";
+        std::ofstream(tmp / "merges.txt") << "#version: 0.2\n";
+        maya::spec::BpeTokenizer bpe;
+        std::string err;
+        check(!bpe.load(tmp.string(), err) && !bpe.loaded(), "M10 overflow vocab id rejected and !loaded()");
+    }
+    // Missing merges.txt after valid vocab.json must leave !loaded()
+    {
+        fs::remove(tmp / "merges.txt", ec);
+        std::ofstream(tmp / "vocab.json") << R"({"a": 0, "b": 1})";
+        maya::spec::BpeTokenizer bpe;
+        std::string err;
+        check(!bpe.load(tmp.string(), err) && !bpe.loaded(), "missing merges leaves !loaded()");
+    }
+    // Duplicate ID in vocab.json must be rejected
+    {
+        std::ofstream(tmp / "vocab.json") << R"({"a": 0, "b": 0})";
+        std::ofstream(tmp / "merges.txt") << "#version: 0.2\n";
+        maya::spec::BpeTokenizer bpe;
+        std::string err;
+        check(!bpe.load(tmp.string(), err) && !bpe.loaded(), "duplicate vocab id rejected");
+    }
+    // Invalid JSON escape must be rejected
+    {
+        std::ofstream(tmp / "vocab.json") << R"({"a\x": 0})";
+        std::ofstream(tmp / "merges.txt") << "#version: 0.2\n";
+        maya::spec::BpeTokenizer bpe;
+        std::string err;
+        check(!bpe.load(tmp.string(), err) && !bpe.loaded(), "invalid JSON escape rejected");
+    }
+    fs::remove_all(tmp, ec);
+    std::printf("BPE hardening tests:       4/4 passed\n");
 }
 
 } // namespace
@@ -1523,8 +1593,9 @@ int main(int argc, char** argv) {
     mock_bpe_tokenizer tok;
     test_mechanical_cases(tok);
     test_negative_controls(tok);
+    test_bpe_hardening();
     std::printf("ALL fnfl-symbolic-draft-test CHECKS PASSED\n");
-    
+
     // Real DeepSeek 1214 BPE exact-ID parity against Python strata_tokenizer.py + live refactor simulation
     if (argc > 1) {
         maya::spec::BpeTokenizer bpe;

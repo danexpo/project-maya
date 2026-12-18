@@ -390,13 +390,18 @@ struct Lookup {
         lanes[0] = std::make_unique<Lane>(min_match_, cap_);
     }
     bool sym_on() const { return sym != nullptr && sym->enabled(); }
-    void init_symbolic(const std::string& pack_dir, int max_w) {
+    void init_symbolic(const std::string& pack_dir, int max_w, int model_vocab) {
         sym_max_w = std::clamp(max_w, 1, 7);
         const std::string tdir = (std::filesystem::path(pack_dir) / "tokenizer").string();
         auto tok = std::make_unique<maya::spec::BpeTokenizer>();
         std::string terr;
         if (!tok->load(tdir, terr)) {
             std::fprintf(stderr, "ds4: MAYA_DS4_SYMBOLIC_DRAFT=1 disabled (%s)\n", terr.c_str());
+            return;
+        }
+        if (tok->vocab_size() == 0 || (model_vocab > 0 && tok->vocab_size() > (size_t) model_vocab)) {
+            std::fprintf(stderr, "ds4: MAYA_DS4_SYMBOLIC_DRAFT=1 disabled (tokenizer vocab %zu incompatible with model vocab %d)\n",
+                         tok->vocab_size(), model_vocab);
             return;
         }
         auto dr = std::make_unique<maya::spec::symbolic_drafter>();
@@ -604,13 +609,21 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     offered = accepted = 0;
     const double t0 = now_ms();
     // Opt-in W<=7 CPU symbolic refactor drafter runs ahead of DSpark and SuffixDrafter (bit-exact under target verify).
-    if (lk != nullptr && lk->sym_on() && room > 1) {
+    if (lk != nullptr && lk->sym_on() && lk->trust_req != 0 && room > 1) {
         const int sym_max = std::min({lk->sym_max_w, room - 1, m.verify_max() - 1});
-        const int ks = sym_max > 0 ? lk->sym->propose(lk->sym_ledger, sym_max, lk->sym_buf.data()) : 0;
+        int ks = sym_max > 0 ? lk->sym->propose(lk->sym_ledger, sym_max, lk->sym_buf.data()) : 0;
+        const int mv = m.vocab();
+        for (int i = 0; i < ks; ++i) {
+            if (lk->sym_buf[(size_t) i] < 0 || lk->sym_buf[(size_t) i] >= mv) {
+                ks = 0;
+                break;
+            }
+        }
         if (ks > 0) {
             const std::vector<int> sw(lk->sym_buf.begin(), lk->sym_buf.begin() + ks);
             int acc = 0, next = -1;
-            if (!m.verify(tok, sw, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            if (!m.verify(tok, sw, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, false))
+                return false;
             lk->sym->observe_round(ks, acc);
             if (round_log().on()) round_log().note(m.pos() - (long long) (acc + 1), true, ks, ks, acc, {});
             counter += (unsigned long long) acc + 1;
@@ -618,9 +631,6 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             out.push_back(next);
             offered = ks;
             accepted = acc;
-            const double ms = now_ms() - t0 + lk->draft_ms;
-            if (dc != nullptr) dc->alone.observe_cost(ks + 1, ms);
-            lk->policy.observe(true, ks + 1, acc, 24, ms);
             ++lk->windows;
             ++lk->trusted;
             lk->offered += ks;
@@ -654,7 +664,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             const int t = lk->policy.choose(lk->t_mtp, k, match).t;
             const std::vector<int> lw(lk->buf.begin(), lk->buf.begin() + (t - 1));
             int acc = 0, next = -1;
-            if (!m.verify(tok, lw, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            if (!m.verify(tok, lw, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, false)) return false;
             if (rl.on()) rl.note(pos0, true, t - 1, t - 1, acc, {});
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(lw[(size_t) i]);
@@ -738,7 +748,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             drafts.resize((size_t) keep);
             int acc = 0, next = -1;
             std::vector<int> acc_toks;
-            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, &acc_toks, room))
+            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, &acc_toks, room,
+                          !from_lk))
                 return false;
             if (rl.on()) rl.note(pos0, from_lk, from_lk ? keep : made, keep, acc, conf);
             counter += (unsigned long long) acc + 1;
@@ -778,7 +789,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         if (pk.lookup && pk.t > 1) {
             const std::vector<int> drafts(lk->buf.begin(), lk->buf.begin() + (pk.t - 1));
             int acc = 0, next = -1;
-            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err)) return false;
+            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, false))
+                return false;
             if (rl.on()) rl.note(pos0, true, k, (int) drafts.size(), acc, {});
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
@@ -1552,7 +1564,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     if (prefix_disk) {
         const char* pd = ds4_env("DS4_PREFIX_DIR");
         const char* sd = std::getenv("MAYA_DS4_SLOT_DIR");
-        prefix_dir = pd ? std::filesystem::path(pd) : sd ? std::filesystem::path(sd) : std::filesystem::path(pack) / "slots";
+        prefix_dir = pd ? std::filesystem::path(pd)
+                        : sd ? (std::filesystem::path(sd) / "prefixes")
+                             : (std::filesystem::path(pack) / "slots" / "prefixes");
         std::error_code ec;
         std::filesystem::create_directories(prefix_dir, ec);
         if (!std::filesystem::is_directory(prefix_dir, ec)) {
@@ -1578,8 +1592,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             ram_total -= prefixes[lru].data.size();
             std::vector<uint8_t>().swap(prefixes[lru].data);
         }
-        // Next drop LRU entries if over count, RAM budget, or disk budget (keep at least 1 newest)
-        while (prefixes.size() > 1 &&
+        // Drop LRU entries when over count, hard RAM budget, or hard disk budget
+        while (!prefixes.empty() &&
                ((int) prefixes.size() > prefix_max || ram_total > prefix_budget ||
                 (prefix_disk && disk_total > prefix_disk_budget))) {
             size_t lru = 0;
@@ -1595,9 +1609,22 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     if (prefix_disk) {
         size_t refused = 0;
-        auto found = maya::ds4::prefix_disk_scan(prefix_dir, slot_identity, (uint64_t) m.max_context(), slot_days, refused);
-        uint64_t total_disk = 0;
+        auto found = maya::ds4::prefix_disk_scan(prefix_dir, slot_identity, (uint64_t) m.max_context(), slot_days,
+                                                 refused, prefix_disk_budget);
+        const int mv = m.vocab();
         for (auto& fd : found) {
+            bool ok = fd.tokens.size() >= prefix_min;
+            for (int32_t tk : fd.tokens) {
+                if (tk < 0 || tk >= mv) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) {
+                ++refused;
+                maya::ds4::prefix_disk_remove(fd.bin_path);
+                continue;
+            }
             Prefix p;
             p.tokens = std::move(fd.tokens);
             p.abl = std::move(fd.abl);
@@ -1605,10 +1632,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             p.disk_bytes = fd.bytes;
             p.digest = fd.digest;
             p.used = ++prefix_clock;
-            total_disk += p.disk_bytes;
             prefixes.push_back(std::move(p));
         }
         prefix_trim();
+        uint64_t total_disk = 0;
+        for (const Prefix& x : prefixes)
+            if (!x.path.empty()) total_disk += x.disk_bytes;
         std::fprintf(stderr, "ds4 prefixes: folder %s: %zu shared start(s) kept from earlier runs (%s)%s\n",
                      prefix_dir.string().c_str(), prefixes.size(), gb(total_disk).c_str(),
                      refused ? (", " + std::to_string(refused) + " stale/mismatched removed").c_str() : "");
@@ -1638,6 +1667,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         for (Prefix& p : prefixes)
             if (p.tokens == t && p.abl == abl) {
                 p.used = ++prefix_clock;
+                if (!p.path.empty()) maya::ds4::prefix_disk_touch(p.path);
                 return;
             }
         const auto t0 = std::chrono::steady_clock::now();
@@ -1663,6 +1693,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::fprintf(stderr, "ds4 prefixes: disk persist skipped (%s)\n", werr.c_str());
             }
         }
+        if (!on_disk && bytes > prefix_budget) return;
         prefixes.push_back(std::move(p));
         prefix_trim();
         uint64_t ram_total = 0, disk_total = 0;
@@ -1675,9 +1706,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), prefixes.size(),
                      gb(ram_total).c_str(), prefix_disk ? (", NVMe " + gb(disk_total)).c_str() : "");
     };
-    // kept start i back in the model (false: it did not load - the state is reset, and the start is dropped)
+    // kept start i back in the model (false: it did not load - the state is reset if modified, and corrupt starts are dropped)
     const auto prefix_take = [&](int i) -> bool {
         Prefix& p = prefixes[(size_t) i];
+        const size_t ntok = p.tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
         std::string e;
         bool from_disk = false;
@@ -1686,31 +1718,38 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         size_t sz = p.data.size();
         if (sz == 0 && !p.path.empty()) {
             from_disk = true;
-            if (!maya::ds4::prefix_disk_read_verified(p.path, p.disk_bytes, p.digest, disk_buf, e)) {
-                std::fprintf(stderr, "ds4 prefixes: quarantining %s (%s) - reading it again\n", p.path.c_str(), e.c_str());
-                maya::ds4::prefix_disk_remove(p.path);
-                prefixes.erase(prefixes.begin() + i);
-                m.reset();
+            bool corrupt = false;
+            const uint64_t read_cap = std::max(prefix_budget, prefix_disk_budget);
+            if (!maya::ds4::prefix_disk_read_verified(p.path, p.disk_bytes, p.digest, disk_buf, e, read_cap,
+                                                      &corrupt)) {
+                std::fprintf(stderr, "ds4 prefixes: %s %s (%s) - reading it again\n",
+                             corrupt ? "quarantining" : "skipping", p.path.c_str(), e.c_str());
+                if (corrupt) {
+                    maya::ds4::prefix_disk_remove(p.path);
+                    prefixes.erase(prefixes.begin() + i);
+                }
                 return false;
             }
             ptr = disk_buf.data();
             sz = disk_buf.size();
         }
         std::vector<maya::ds4::PicMark> marks;
-        if (!m.slot_load(ptr, sz, (int64_t) p.tokens.size(), e, &marks) || !marks.empty() ||
-            (size_t) m.pos() != p.tokens.size()) {
-            std::fprintf(stderr, "ds4: taking a shared start back failed (%s) - reading it again\n", e.c_str());
+        if (!m.slot_load(ptr, sz, (int64_t) ntok, e, &marks) || !marks.empty() || (size_t) m.pos() != ntok ||
+            m.tokens() != p.tokens) {
+            std::fprintf(stderr, "ds4: taking a shared start back failed (%s) - reading it again\n",
+                         e.empty() ? "token sequence mismatch" : e.c_str());
             if (!p.path.empty()) maya::ds4::prefix_disk_remove(p.path);
             prefixes.erase(prefixes.begin() + i);
             m.reset();
             return false;
         }
         p.used = ++prefix_clock;
+        if (!p.path.empty()) maya::ds4::prefix_disk_touch(p.path);
         if (from_disk && sz <= prefix_budget) {
             p.data = std::move(disk_buf);
             prefix_trim();
         }
-        std::fprintf(stderr, "ds4: took back a %zu-token shared start%s (%.2f s)\n", p.tokens.size(),
+        std::fprintf(stderr, "ds4: took back a %zu-token shared start%s (%.2f s)\n", ntok,
                      from_disk ? " from NVMe" : "",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         return true;
@@ -4854,7 +4893,7 @@ int main(int argc, char** argv) {
                          lk_reuse_check_on() ? " (check=1)" : "");
         if (const char* sv = ds4_env("DS4_SYMBOLIC_DRAFT"); sv != nullptr && std::atoi(sv) != 0) {
             const char* mw = ds4_env("DS4_SYMBOLIC_MAX_W");
-            lk->init_symbolic(o.pack, mw != nullptr ? std::atoi(mw) : 7);
+            lk->init_symbolic(o.pack, mw != nullptr ? std::atoi(mw) : 7, m.vocab());
         }
     }
     std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)

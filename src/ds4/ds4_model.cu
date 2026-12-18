@@ -15582,6 +15582,7 @@ struct Model::Impl {
         chunk_logits.clear();
         fed_n = 0;
         slot_held = false;
+        drafts_q = false;
         ck[0].pos = ck[1].pos = ck[2].pos = -1;
         mk.clear();
         if (skip_gpu) return;
@@ -16026,6 +16027,12 @@ struct Model::Impl {
         std::vector<int32_t> toks_in((size_t) n);
         std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
         off += (size_t) n * 4;
+        for (int32_t tk : toks_in) {
+            if (tk < 0 || tk >= g.vocab) {
+                err = "the slot holds an out-of-range token";
+                return false;
+            }
+        }
         std::vector<PicMark> marks;
         {
             uint64_t np = 0;
@@ -16229,6 +16236,7 @@ struct Model::Impl {
             mk.erase(mk.begin() + mark_victim(u));
         }
         slot_held = false;
+        drafts_q = false;
         ok = true;
         return true;
     }
@@ -25821,7 +25829,8 @@ struct Model::Impl {
 
     bool verify(int y, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                 uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err,
-                std::vector<int>* accepted_out = nullptr, int max_out = 0) {
+                std::vector<int>* accepted_out = nullptr, int max_out = 0, bool allow_drafts_q = true) {
+        if (!allow_drafts_q) drafts_q = false;
         if (part_link()) return part_verify(y, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
         const int64_t p0 = pos;
         const int n = (int) std::min<size_t>(drafts.size(), (size_t) kWin - 1);
@@ -26148,8 +26157,8 @@ struct Model::Impl {
             // (never d itself): each row a token distributed as the model's own draw at that position, p through the
             // request's chain - the top_k / top_p / min_p cut included (the drafter's argmax can lie outside it: p(d) 0,
             // never kept); past the first rejection the rows do not count
-            const bool own = drafts_q && dq_temp == temperature && dq_top_p == top_p && dq_top_k == top_k &&
-                             dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
+            const bool own = allow_drafts_q && drafts_q && dq_temp == temperature && dq_top_p == top_p &&
+                             dq_top_k == top_k && dq_min_p == min_p && dq_seed == seed && dq_counter == counter;
             if (!own) {   // the drafter's argmax: q a point at each draft
                 for (int i = 0; i < n; ++i) {
                     h_specq[(size_t) i].n = 1;
@@ -26361,6 +26370,7 @@ struct Model::Impl {
 
     // ---- a window: T tokens at positions pos .. pos + T - 1 through every layer; the logits of its last `logits` rows
     bool step(int token, bool want_logits, std::string& err) {
+        drafts_q = false;
         main_at.store("a decode step", std::memory_order_relaxed);
         tok_ab_begin();
         bool ok;
@@ -38488,11 +38498,13 @@ bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string
                       [&] { return p.draft(y, d, c, err, t, tp, tk, mp, seed, counter, max_n, conf_min, cum_min, min_n); });
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
-                   int& accepted, int& next, std::string& err, std::vector<int>* accepted_out, int max_out) {
+                   int& accepted, int& next, std::string& err, std::vector<int>* accepted_out, int max_out,
+                   bool allow_drafts_q) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err,
-                      [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, accepted_out, max_out); });
+    return pool_guard(p, p0, false, err, [&] {
+        return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, accepted_out, max_out, allow_drafts_q);
+    });
 }
 bool Model::has_tree_draft() const { return p_->has_tree_draft(); }
 int Model::last_verify_T() const { return p_->last_vt; }

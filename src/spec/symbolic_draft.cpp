@@ -1938,12 +1938,27 @@ symbolic_drafter::refactor_state symbolic_drafter::infer_state(
                     }
                 }
             }
-            // Tolerate body-internal usage of the newly added parameter (without control-flow change)
-            if (!explained) {
-                for (const auto & kv : st.sig_add_rules) {
-                    if (line_contains_ident(e_ln, kv.second.param_name, lang)) {
-                        explained = true;
-                        break;
+            // Tolerate body-internal usage of the newly added parameter (without control-flow change or unrelated rewrite)
+            if (!explained && !has_control_flow_change(o_ln, e_ln, lang)) {
+                bool shares_ident = false;
+                const auto o_toks = lex_non_ws(o_ln, lang);
+                const auto e_toks = lex_non_ws(e_ln, lang);
+                for (const auto & ot : o_toks) {
+                    if (ot.kind != tok_kind::ident || is_keyword(lang, ot.text)) continue;
+                    for (const auto & et : e_toks) {
+                        if (et.kind == tok_kind::ident && et.text == ot.text) {
+                            shares_ident = true;
+                            break;
+                        }
+                    }
+                    if (shares_ident) break;
+                }
+                if (shares_ident) {
+                    for (const auto & kv : st.sig_add_rules) {
+                        if (line_contains_ident(e_ln, kv.second.param_name, lang)) {
+                            explained = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -2242,39 +2257,50 @@ int32_t symbolic_drafter::propose_impl(const int32_t * out_toks, size_t n_out_to
         }
     }
 
-    const std::string completed_block = committed_text_.substr(code_start, last_nl - code_start);
-    const std::string partial_line = committed_text_.substr(last_nl + 1);
-    const auto completed_lines = split_completed_lines_strip_cr(completed_block);
-    if (completed_lines.size() < 2) {
+    const size_t n_completed =
+        1u + static_cast<size_t>(std::count(committed_text_.begin() + static_cast<std::ptrdiff_t>(code_start),
+                                            committed_text_.begin() + static_cast<std::ptrdiff_t>(last_nl), '\n'));
+    if (n_completed < 2) {
         return 0;
     }
 
     // Recompute alignment only when a new completed line arrives (or code_start changes)
-    if (cached_code_start_ != code_start || cached_completed_count_ != completed_lines.size()) {
+    if (cached_code_start_ != code_start || cached_completed_count_ != n_completed) {
         if (cached_code_start_ != code_start || dead_blocks_.size() != blocks_.size()) {
             dead_blocks_.assign(blocks_.size(), 0);
         }
         cached_code_start_ = code_start;
-        cached_completed_count_ = completed_lines.size();
+        cached_completed_count_ = n_completed;
         cached_block_idx_ = -1;
         cached_state_ = refactor_state();
 
-        int32_t best_score = -1;
-        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            if (dead_blocks_[bi]) {
-                continue;
+        bool any_alive = false;
+        for (uint8_t d : dead_blocks_) {
+            if (!d) {
+                any_alive = true;
+                break;
             }
-            refactor_state cand = infer_state(blocks_[bi], completed_lines);
-            if (cand.permanent_mismatch) {
-                dead_blocks_[bi] = 1;
-                continue;
-            }
-            if (cand.triggered) {
-                const int32_t score = cand.aligned_lines * 4 + cand.exact_anchor_lines;
-                if (score > best_score) {
-                    best_score = score;
-                    cached_block_idx_ = static_cast<int32_t>(bi);
-                    cached_state_ = std::move(cand);
+        }
+        if (any_alive) {
+            const std::string completed_block = committed_text_.substr(code_start, last_nl - code_start);
+            const auto completed_lines = split_completed_lines_strip_cr(completed_block);
+            int32_t best_score = -1;
+            for (size_t bi = 0; bi < blocks_.size(); ++bi) {
+                if (dead_blocks_[bi]) {
+                    continue;
+                }
+                refactor_state cand = infer_state(blocks_[bi], completed_lines);
+                if (cand.permanent_mismatch) {
+                    dead_blocks_[bi] = 1;
+                    continue;
+                }
+                if (cand.triggered) {
+                    const int32_t score = cand.aligned_lines * 4 + cand.exact_anchor_lines;
+                    if (score > best_score) {
+                        best_score = score;
+                        cached_block_idx_ = static_cast<int32_t>(bi);
+                        cached_state_ = std::move(cand);
+                    }
                 }
             }
         }
@@ -2283,6 +2309,7 @@ int32_t symbolic_drafter::propose_impl(const int32_t * out_toks, size_t n_out_to
     if (cached_block_idx_ < 0 || !cached_state_.triggered) {
         return 0;
     }
+    const std::string partial_line = committed_text_.substr(last_nl + 1);
 
     const symbolic_source_block & blk = blocks_[static_cast<size_t>(cached_block_idx_)];
     const std::string projected = project_window(blk, cached_state_, has_fence, 8);
