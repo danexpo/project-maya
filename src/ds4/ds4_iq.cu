@@ -3157,8 +3157,16 @@ bool mmq_on() {
     return enabled;
 }
 
+bool mmq_iq2xs_on() {
+    static const bool enabled = [] {
+        const char* e = std::getenv("MAYA_DS4_MMQ_IQ2XS");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
 // the rows an expert needs to take MMQ; the set's others stay on the light kernels and the tiles, after it.
-// MAYA_DS4_EXPERT_MMQ_MIN sets it (1: every expert of the set); unset: 32 for IQ1_S, every expert for the other types
+// MAYA_DS4_EXPERT_MMQ_MIN sets it (1: every expert of the set); unset: 32 for IQ1_S/IQ2_XS, every expert for the other types
 int mmq_min_rows(int type) {
     static const int set = [] {
         const char* e = std::getenv("MAYA_DS4_EXPERT_MMQ_MIN");
@@ -3166,7 +3174,7 @@ int mmq_min_rows(int type) {
         const int n = std::atoi(e);
         return n <= 1 ? 1 : std::max(n, kLightRows + 1);   // (the light kernels take every expert of up to kLightRows)
     }();
-    return set > 0 ? set : type == kIQ1_S ? 32 : 1;
+    return set > 0 ? set : (type == kIQ1_S || type == kIQ2_XS) ? 32 : 1;
 }
 // the most rows of the set's experts MMQ leaves out (0: none)
 int mmq_rest_rows(const SetArgs& a, int type) {
@@ -3193,7 +3201,9 @@ bool mmq_wanted(const SetArgs& a, bool gate_up) {
     if (gate_up ? (a.xf == nullptr || a.h == nullptr) : (a.xh == nullptr || a.y == nullptr)) return false;
     if (gate_up && a.tu != 0 && a.tu != a.tg) return false;   // (MMQ's gate / up: one type for both)
     const int type = gate_up ? a.tg : a.td;
-    if (type != kIQ2_S && type != kIQ2_XXS && type != kIQ3_S && type != kIQ3_XXS && type != kIQ1_S) return false;
+    if (type != kIQ2_S && type != kIQ2_XXS && type != kIQ3_S && type != kIQ3_XXS && type != kIQ1_S &&
+        !(type == kIQ2_XS && mmq_iq2xs_on()))
+        return false;
     if (a.max_rows < mmq_min_rows(type)) return false;   // (no expert of the set would take it)
     if (!maya::prefill::mmq::built() || !maya::prefill::mmq::supported(gate_up ? a.tg : a.td)) return false;
     return true;
@@ -3365,7 +3375,7 @@ bool mmq_gate_up(const SetArgs& a, cudaStream_t s) {
         if (cnt <= 0 || cnt < mmq_min_rows(a.tg)) continue;   // (the rest: the light kernels and tiles, after this)
         p.n = 1;
         p.bounds = sc.b + e;
-        p.max_rows = a.tg == kIQ2_S ? std::max(cnt, 32) : cnt;
+        p.max_rows = (a.tg == kIQ2_S || a.tg == kIQ2_XS) ? std::max(cnt, 32) : cnt;
         p.expert_bytes = 0;
         p.w = (const uint8_t*) a.wbase + a.tr[0] + (size_t) e * a.stride;
         p.dst = sc.gu;
@@ -3420,7 +3430,7 @@ bool mmq_down(const SetArgs& a, cudaStream_t s) {
         if (cnt <= 0 || cnt < mmq_min_rows(a.td)) continue;   // (the rest: the light kernels and tiles, after this)
         p.n = 1;
         p.bounds = sc.b + e;
-        p.max_rows = cnt;
+        p.max_rows = (a.td == kIQ2_S || a.td == kIQ2_XS) ? std::max(cnt, 32) : cnt;
         p.expert_bytes = 0;
         p.w = (const uint8_t*) a.wbase + a.tr[2] + (size_t) e * a.stride;
         p.dst = a.y;

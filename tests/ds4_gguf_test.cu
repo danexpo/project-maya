@@ -3740,6 +3740,113 @@ void test_mx_lane(cudaStream_t s) {
     cudaFree(dx), cudaFree(dpw), cudaFree(dpp), cudaFree(dh), cudaFree(dout), cudaFree(E.dev);
 }
 
+void test_mmq_iq2xs(cudaStream_t s) {
+#if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
+    const int D = 5120, F = 2304;
+    const int counts[] = {0, 7, 16, 31, 32, 33, 48, 64, 96};
+    const int n_exp = (int) (sizeof(counts) / sizeof(counts[0]));
+    const std::pair<int, int> pairs[] = {{gg::iq::kIQ2_XXS, gg::iq::kIQ2_XS}, {gg::iq::kIQ2_XS, gg::iq::kIQ2_XS}};
+    std::mt19937 rng(20261218);
+    auto frand = [&] { return std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng); };
+    for (const auto& pr : pairs) {
+        QExperts E = make_q(D, F, n_exp, pr.first, pr.second);
+        for (int row0 : {0, 17}) {
+            std::vector<int> bounds(n_exp + 1, row0);
+            int max_rows = 0;
+            for (int e = 0; e < n_exp; ++e) {
+                bounds[e + 1] = bounds[e] + counts[e];
+                max_rows = std::max(max_rows, counts[e]);
+            }
+            const int R = bounds[n_exp] - row0;
+            const int total_buf = row0 + R;
+            const int NT = 64;
+            std::vector<float> xs((size_t) NT * D);
+            for (auto& v : xs) v = frand();
+            std::vector<int> idx(total_buf, 0);
+            for (int r = row0; r < total_buf; ++r) idx[r] = (int) (rng() % NT);
+            float* dxs = dev(xs);
+            int *dbd = dev(bounds), *didx = dev(idx);
+            uint16_t* dh_ref = dev(std::vector<uint16_t>((size_t) total_buf * F, 0));
+            uint16_t* dh_mmq = dev(std::vector<uint16_t>((size_t) total_buf * F, 0));
+            float* dy_ref = dev(std::vector<float>((size_t) total_buf * D, 0.0f));
+            float* dy_mmq = dev(std::vector<float>((size_t) total_buf * D, 0.0f));
+            x3::SetArgs sa;
+            sa.wbase = E.dev;
+            sa.stride = E.blob;
+            sa.lay = E.lay;
+            sa.n_exp = n_exp;
+            sa.bounds = dbd;
+            sa.row0 = row0;
+            sa.max_rows = max_rows;
+            sa.n_embd = D;
+            sa.n_ff = F;
+            sa.limit = 10.0f;
+            // Reference without MmqRowsScope (tiles + light kernels)
+            gg::set_gate_up(sa, dxs, D, didx + row0, dh_ref + (size_t) row0 * F, F, s);
+            gg::set_down(sa, dh_ref + (size_t) row0 * F, F, dy_ref + (size_t) row0 * D, D, s);
+            // MMQ path with MmqRowsScope
+            {
+                gg::iq::MmqRowsScope mmq_rows(R, bounds.data());
+                gg::set_gate_up(sa, dxs, D, didx + row0, dh_mmq + (size_t) row0 * F, F, s);
+                gg::set_down(sa, dh_mmq + (size_t) row0 * F, F, dy_mmq + (size_t) row0 * D, D, s);
+            }
+            CU(cudaStreamSynchronize(s));
+            const std::vector<uint16_t> h_ref = host(dh_ref + (size_t) row0 * F, (size_t) R * F);
+            const std::vector<uint16_t> h_mmq = host(dh_mmq + (size_t) row0 * F, (size_t) R * F);
+            const std::vector<float> y_ref = host(dy_ref + (size_t) row0 * D, (size_t) R * D);
+            const std::vector<float> y_mmq = host(dy_mmq + (size_t) row0 * D, (size_t) R * D);
+            int nonfinite = 0;
+            int rest_diff_h = 0, rest_diff_y = 0;
+            double h_dot = 0, h_na = 0, h_nb = 0, h_err2 = 0;
+            double y_dot = 0, y_na = 0, y_nb = 0, y_err2 = 0;
+            for (int e = 0; e < n_exp; ++e) {
+                const int r0 = bounds[e] - row0, r1 = bounds[e + 1] - row0;
+                const bool rest_gu = counts[e] < 32 && pr.first == gg::iq::kIQ2_XS;
+                const bool rest_dn = counts[e] < 32 && pr.second == gg::iq::kIQ2_XS;
+                for (int r = r0; r < r1; ++r) {
+                    for (int f = 0; f < F; ++f) {
+                        const size_t i = (size_t) r * F + f;
+                        if (rest_gu && h_ref[i] != h_mmq[i]) ++rest_diff_h;
+                        const float a = __half2float(*(const __half*) &h_ref[i]);
+                        const float b = __half2float(*(const __half*) &h_mmq[i]);
+                        if (!std::isfinite(b)) ++nonfinite;
+                        h_dot += (double) a * b;
+                        h_na += (double) a * a;
+                        h_nb += (double) b * b;
+                        h_err2 += (double) (a - b) * (a - b);
+                    }
+                    for (int d = 0; d < D; ++d) {
+                        const size_t i = (size_t) r * D + d;
+                        if (rest_gu && rest_dn && y_ref[i] != y_mmq[i]) ++rest_diff_y;
+                        const float a = y_ref[i], b = y_mmq[i];
+                        if (!std::isfinite(b)) ++nonfinite;
+                        y_dot += (double) a * b;
+                        y_na += (double) a * a;
+                        y_nb += (double) b * b;
+                        y_err2 += (double) (a - b) * (a - b);
+                    }
+                }
+            }
+            const double h_cos = h_dot / (std::sqrt(h_na * h_nb) + 1e-30);
+            const double h_rel = std::sqrt(h_err2 / (h_na + 1e-30));
+            const double y_cos = y_dot / (std::sqrt(y_na * y_nb) + 1e-30);
+            const double y_rel = std::sqrt(y_err2 / (y_na + 1e-30));
+            const bool ok = nonfinite == 0 && rest_diff_h == 0 && rest_diff_y == 0 &&
+                            h_cos > 0.999 && h_rel < 0.03 && y_cos > 0.999 && y_rel < 0.03;
+            if (!ok) ++g_fail;
+            std::printf("mmq %s/%s row0=%d: %s  nonfin=%d rest_diff=%d/%d  h(cos=%.6f rel=%.4f) y(cos=%.6f rel=%.4f)\n",
+                        tn(pr.first), tn(pr.second), row0, ok ? "ok" : "FAIL", nonfinite, rest_diff_h, rest_diff_y,
+                        h_cos, h_rel, y_cos, y_rel);
+            cudaFree(dxs), cudaFree(dbd), cudaFree(didx), cudaFree(dh_ref), cudaFree(dh_mmq), cudaFree(dy_ref), cudaFree(dy_mmq);
+        }
+        cudaFree(E.dev);
+    }
+#else
+    (void) s;
+    std::printf("mmq iq2xs: skip (HIP only)\n");
+#endif
+}
+
 int main(int argc, char** argv) {
     cudaStream_t s;
     CU(cudaStreamCreate(&s));
@@ -3826,6 +3933,12 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--ud") == 0) {   // unsloth's UD layer pairs alone: the token, window,
         for (const auto& pr : kUDPairs) test_experts_q(512, 256, pr.first, pr.second, s);   // prompt and CPU lane
         for (const auto& pr : kUDPairs) test_lane_q(pr, s);   // paths, then the PCIe lane's streamed experts
+        if (gg::launch_errors() != 0) ++g_fail;
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--mmq-iq2xs") == 0) {   // HIP MMQ parity for IQ2_XS sets (D=5120, F=2304)
+        test_mmq_iq2xs(s);
         if (gg::launch_errors() != 0) ++g_fail;
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
