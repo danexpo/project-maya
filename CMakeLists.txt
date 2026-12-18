@@ -2493,12 +2493,24 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests, exactly as P2.S3 specifies.
 # Plan v0.3 P6: speculation components that need no GPU.
-add_library(maya_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
+add_library(maya_spec STATIC
+  src/spec/suffix_drafter.cpp
+  src/spec/controller.cpp
+  src/spec/draft_policy.cpp
+  src/spec/symbolic_draft.cpp
+  src/spec/bpe_tokenizer.cpp
+)
 target_include_directories(maya_spec PUBLIC include)
 if(MAYA_BUILD_TESTS)
   add_executable(suffix_drafter_test src/spec/suffix_drafter_test.cpp)
   target_link_libraries(suffix_drafter_test PRIVATE maya_spec)
   add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
+  add_executable(ds4_symbolic_draft_test tests/ds4_symbolic_draft_test.cpp)
+  target_link_libraries(ds4_symbolic_draft_test PRIVATE maya_spec)
+  add_test(NAME ds4_symbolic_draft_test COMMAND ds4_symbolic_draft_test)
+  add_executable(ds4_prefix_disk_test tests/ds4_prefix_disk_test.cpp)
+  target_include_directories(ds4_prefix_disk_test PRIVATE src/ds4)
+  add_test(NAME ds4_prefix_disk_test COMMAND ds4_prefix_disk_test)
   add_executable(controller_test src/spec/controller_test.cpp)
   target_link_libraries(controller_test PRIVATE maya_spec)
   add_test(NAME controller_test COMMAND controller_test)
