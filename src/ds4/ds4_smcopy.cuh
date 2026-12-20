@@ -99,6 +99,16 @@ inline cudaError_t copy2d(void* dst, size_t dpitch, const void* src, size_t spit
     if (nb > (size_t) (max_blocks < 1 ? 1 : max_blocks)) nb = (size_t) (max_blocks < 1 ? 1 : max_blocks);
     const unsigned char* sp = static_cast<const unsigned char*>(src);
     unsigned char* dp = static_cast<unsigned char*>(dst);
+#if defined(DS4_SMCOPY_GRAPHS) && !defined(MAYA_DS4_IQ_ONLY)
+    maya::ds4::graphs::Dyn dyn;
+    switch (vw) {
+        case 16: maya::ds4::raw_launch(copy_kernel<16>, (unsigned) nb, kThreads, 0, s, sp, dp, width, rows, spitch, dpitch); break;
+        case 8: maya::ds4::raw_launch(copy_kernel<8>, (unsigned) nb, kThreads, 0, s, sp, dp, width, rows, spitch, dpitch); break;
+        case 4: maya::ds4::raw_launch(copy_kernel<4>, (unsigned) nb, kThreads, 0, s, sp, dp, width, rows, spitch, dpitch); break;
+        case 2: maya::ds4::raw_launch(copy_kernel<2>, (unsigned) nb, kThreads, 0, s, sp, dp, width, rows, spitch, dpitch); break;
+        default: maya::ds4::raw_launch(copy_kernel<1>, (unsigned) nb, kThreads, 0, s, sp, dp, width, rows, spitch, dpitch); break;
+    }
+#else
     switch (vw) {
         case 16: copy_kernel<16><<<(unsigned) nb, kThreads, 0, s>>>(sp, dp, width, rows, spitch, dpitch); break;
         case 8: copy_kernel<8><<<(unsigned) nb, kThreads, 0, s>>>(sp, dp, width, rows, spitch, dpitch); break;
@@ -106,6 +116,7 @@ inline cudaError_t copy2d(void* dst, size_t dpitch, const void* src, size_t spit
         case 2: copy_kernel<2><<<(unsigned) nb, kThreads, 0, s>>>(sp, dp, width, rows, spitch, dpitch); break;
         default: copy_kernel<1><<<(unsigned) nb, kThreads, 0, s>>>(sp, dp, width, rows, spitch, dpitch); break;
     }
+#endif
     return cudaGetLastError();
 }
 

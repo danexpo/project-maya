@@ -923,6 +923,48 @@ __global__ void __launch_bounds__(1024) project_out_kernel(float* __restrict__ y
     for (int e = threadIdx.x; e < dim; e += blockDim.x) y[e] -= a * r[e];
 }
 
+// Fused optional late CPU-part add + ablation project_out + hc_post: one 1024-thread block per row t (dim <= 8192).
+__global__ void __launch_bounds__(1024) hc_post_ablate_kernel(const float* __restrict__ y, const float* __restrict__ r,
+                                                              float scale, const float* __restrict__ part,
+                                                              size_t stride, const int* __restrict__ flag,
+                                                              const float* __restrict__ res,
+                                                              const float* __restrict__ post,
+                                                              const float* __restrict__ comb, int dim, int hc,
+                                                              float* __restrict__ out) {
+    const int t = blockIdx.x;
+    __shared__ int on;
+    __shared__ float sp[8], sc[64];
+    if (threadIdx.x == 0) on = (part != nullptr && flag != nullptr) ? flag[t] : 0;
+    if (threadIdx.x < 8) sp[threadIdx.x] = post[(size_t) t * 8 + threadIdx.x];
+    if (threadIdx.x < 64) sc[threadIdx.x] = comb[(size_t) t * 64 + threadIdx.x];
+    __syncthreads();
+    const float* yt = y + (size_t) t * dim;
+    const float* pt = on != 0 ? part + (size_t) t * stride : nullptr;
+    float yv[8];
+    float dot = 0.0f;
+    int n = 0;
+    for (int e = threadIdx.x; e < dim; e += 1024, ++n) {
+        float v = yt[e];
+        if (pt != nullptr) v = __fadd_rn(v, pt[e]);
+        yv[n] = v;
+        dot += r[e] * v;
+    }
+    const float a = scale * block_sum(dot);
+    const float* rt = res + (size_t) t * hc * dim;
+    float* ot = out + (size_t) t * hc * dim;
+    n = 0;
+    for (int e = threadIdx.x; e < dim; e += 1024, ++n) {
+        const float ye = yv[n] - a * r[e];
+        float rv[8];
+        for (int j = 0; j < hc; ++j) rv[j] = rt[(size_t) j * dim + e];
+        for (int k = 0; k < hc; ++k) {
+            float acc = sp[k] * ye;
+            for (int j = 0; j < hc; ++j) acc += sc[j * hc + k] * rv[j];
+            ot[(size_t) k * dim + e] = acc;
+        }
+    }
+}
+
 __global__ void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
                                const float* __restrict__ post, const float* __restrict__ comb, int dim, int hc,
                                float* __restrict__ out) {
@@ -7727,6 +7769,18 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
 void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s) {
     if (T > 0) raw_launch(project_out_kernel, T, 1024, 0, s, y, r, scale, dim);
 }
+bool hc_post_ablate(const float* y, const float* r, float scale, const float* part, size_t stride, const int* flag,
+                    const float* res, const float* post, const float* comb, int dim, int hc, int T, float* out,
+                    cudaStream_t s) {
+    if (T <= 0 || dim <= 0 || dim > 8192 || hc < 1 || hc > 8 || r == nullptr) return false;
+    if (part != nullptr) {
+        graphs::Dyn dyn;
+        raw_launch(hc_post_ablate_kernel, T, 1024, 0, s, y, r, scale, part, stride, flag, res, post, comb, dim, hc, out);
+    } else {
+        raw_launch(hc_post_ablate_kernel, T, 1024, 0, s, y, r, scale, part, stride, flag, res, post, comb, dim, hc, out);
+    }
+    return true;
+}
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     pdl_launch(hc_mix_scale_kernel, T, kThreads, 0, s, h, hcdim, n_mix, eps, mixes);
 }
@@ -9427,7 +9481,8 @@ bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cuda
         (reinterpret_cast<uintptr_t>(a.recv) & 15u) || (reinterpret_cast<uintptr_t>(a.peer_recv) & 15u) || !a.flags ||
         !a.peer_flags || !a.error || !a.timeout_ticks || a.stride < size_t(n) || a.stride % 4) return false;
     const int blocks = std::max(1, std::min(kPeerArBlocks, cdiv(n / 4, kThreads)));
-    ar_peer_kernel<<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq);
+    graphs::Dyn dyn;
+    raw_launch(ar_peer_kernel, blocks, kThreads, 0, s, x, n / 4, a, mi, seq);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 // CUDA loads a kernel on a device at its first launch there (lazy loading, the default since CUDA 12.2), and with

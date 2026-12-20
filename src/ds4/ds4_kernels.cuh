@@ -101,6 +101,10 @@ void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int 
 /// out[t][k][e] = post[t][k] y[t][e] + sum_j comb[t][j][k] res[t][j][e]  (out must not alias res).
 void hc_post(const float* y, const float* res, const float* post, const float* comb, int dim, int hc, int T,
              float* out, cudaStream_t s);
+/// Fused optional late CPU-part add + ablation project_out + hc_post in one launch (bit-exact with separate launches).
+bool hc_post_ablate(const float* y, const float* r, float scale, const float* part, size_t stride, const int* flag,
+                    const float* res, const float* post, const float* comb, int dim, int hc, int T, float* out,
+                    cudaStream_t s);
 /// hc_post with out = res (h), the same arithmetic: a chunk keeps one copy of its streams.
 /// h_inv set (with eps): also computes rsqrt(mean(h_row^2) + eps) per token for hc_mix_scale_inv.
 /// next_x set (with next_pre, hc == 4, dim <= 8192): also fuses next sublayer's hc_pre_norm (+ FP16 next_x16)

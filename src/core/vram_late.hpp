@@ -139,6 +139,13 @@ inline Step check(Gpu& g, size_t fr, size_t tot, size_t res, bool given, size_t 
     want = (want + kStep - 1) / kStep * kStep;
     const int64_t lim = std::max<int64_t>((int64_t) g.late, ((int64_t) g.late + (int64_t) std::min(room, tot)) / kStep * kStep);
     want = std::min(want, lim);
+    if (want < (int64_t) g.kept) {
+        // Hysteresis: do not shrink a GPU's late allowance unless it has >= 128 MiB surplus, and step down conservatively
+        // so multi-GPU cards cannot ping-pong reserve shortfalls across restarts.
+        const int64_t surplus = (int64_t) g.kept - want;
+        if (surplus < 4 * kStep) return s;
+        want = (int64_t) g.kept - ((surplus / 2) / kStep * kStep);
+    }
     if (std::llabs(want - (int64_t) g.kept) < kStep) return s;
     s.moved = true;
     s.want = want;

@@ -413,7 +413,7 @@ struct Q8Job {
     int k, rows;
 };
 struct Q8Jobs {
-    Q8Job j[x3::kMaxMvJobs];
+    Q8Job j[x3::kMaxMvJobs] = {};
 };
 __global__ void __launch_bounds__(kThreads) q8_quant_jobs_kernel(const Q8Jobs J) {
     pdl_wait();

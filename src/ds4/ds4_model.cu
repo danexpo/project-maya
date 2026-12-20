@@ -62,6 +62,7 @@
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
 #include "ds4_reader_cpus.hpp"
+#define DS4_SMCOPY_GRAPHS 1
 #include "ds4_smcopy.cuh"   // (DS4_SMCOPY_IN: a decode pass's small inputs by an SM copy)
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
@@ -34262,7 +34263,6 @@ struct Model::Impl {
         else if (ln_zc_nowait) why = "DS4_STREAM_ZC_NOWAIT";
         else if (x_early) why = "DS4_X_EARLY";
         else if (topk_check || index_check) why = "the top-k / indexer checks";
-        else if (devs[(size_t) head_dev].abl_r != nullptr || !abl_on.empty()) why = "ablation";
         else if (sync_decode) why = "DS4_SYNC";
         if (why != nullptr) {
             std::fprintf(stderr, "ds4: MAYA_DS4_GRAPHS=1 stays off: %s\n", why);
@@ -34287,6 +34287,7 @@ struct Model::Impl {
         mix((uint64_t) T);
         mix(spec_win ? 1u : 0u);
         mix((head_fast_greedy || head_defer_gather) ? 1u : 0u);
+        mix((!abl_on.empty() && abl_on[(size_t) abl_seq()] != 0) ? 1u : 0u);
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
             if (l.ratio <= 1) continue;   // (a ratio-1 layer's group completes every window)
@@ -35169,23 +35170,12 @@ struct Model::Impl {
             m.jr.e.clear();
             m.jr.a.clear();
             if (!graphs_match(m)) {
-                // the window still runs - its own capture's graph, the values its own traversal staged.  The
-                // bucket cannot be re-fed without the match, so graphs disarm and decode continues eager; the
-                // window's bookkeeping already advanced in its one traversal, and an eager retry would advance
-                // it a second time (the recap hangs' very shape)
-                for (int dj : members) {
-                    GraphMem& mm = w->mem[(size_t) dj];
-                    if (mm.x == nullptr) continue;
-                    cudaSetDevice(devs[(size_t) dj].id);
-                    CK(cudaGraphLaunch(mm.x, devs[(size_t) dj].st));
-                    if (!idle_ev.empty()) {
-                        CK(cudaEventRecord(idle_ev[(size_t) dj], devs[(size_t) dj].st));
-                        idle_win[(size_t) dj].store(wplan.win, std::memory_order_release);
-                    }
-                    ++graphs_launched;
-                }
+                // Never launch a partial member set (later members are not instantiated yet and skipping them deadlocks
+                // peer collectives). Drop the bucket, restore pre-capture bookkeeping, disarm graphs, and run eager.
+                drop(*w);
                 disarm("a captured launch would not match its journal entry");
-                return true;
+                restore();
+                return eager();
             }
         }
         (void) any;
@@ -36368,8 +36358,13 @@ struct Model::Impl {
                 window_allreduce(d, d.ao, T * D, mi, ag, s);
         }
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-        ablate(d, d.ao, T, wp, s, mi);
-        if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
+        if (!ap && wp.nrow == 0 && !maya::ablcap::on() && d.abl_r != nullptr && !abl_on.empty() &&
+            abl_on[(size_t) abl_seq()] &&
+            hc_post_ablate(d.ao, d.abl_r, abl_scale, nullptr, 0, nullptr, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s)) {
+        } else {
+            ablate(d, d.ao, T, wp, s, mi);
+            if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
+        }
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
         prof_mark(d, 1);
@@ -36768,10 +36763,16 @@ struct Model::Impl {
                 hp.out = d.h2;
                 lp = late_post(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, hp, s);
             }
-            if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-            ablate(d, d.moe_out, T, wp, s, mi);
-            if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            if (!lp && wp.nrow == 0 && !maya::ablcap::on() && d.abl_r != nullptr && !abl_on.empty() &&
+                abl_on[(size_t) abl_seq()] &&
+                hc_post_ablate(d.moe_out, d.abl_r, abl_scale, late ? resps[slot].part[0] : nullptr, kMaxDim,
+                               late ? resps[slot].cpu : nullptr, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s)) {
+            } else {
+                if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
+                ablate(d, d.moe_out, T, wp, s, mi);
+                if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
+            }
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);
