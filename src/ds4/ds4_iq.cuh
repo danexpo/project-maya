@@ -24,7 +24,7 @@ constexpr int kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kIQ2_XXS = 16, kIQ
               kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29;
 // the dense matrices' types (a GGUF's attention, shared experts, output head - maya-mm3's MiniMax quants): the GEMVs
 // (mv), the FP16 rows (f16_rows) and decode_values only - not the routed experts' kernels
-constexpr int kQ8_0 = 8, kQ6_K = 14;
+constexpr int kQ8_0 = 8, kQ6_K = 14, kQ6_KR = 114;   // kQ6_KR: 288 B / 256 vals aligned Volta DP4A repack of Q6_K
 
 /// The routed experts' activation between gate / up and down (Args::act, SetArgs::act):
 ///   kActSwiglu  DeepSeek's clamped SwiGLU: g = min(g, limit), u = clamp(u, -limit, limit), silu(g) u (limit 0: none)
@@ -49,6 +49,8 @@ int block_bytes(int type);
 inline size_t row_bytes(int type, int64_t k) { return (size_t) (k / block_values(type)) * (size_t) block_bytes(type); }
 /// The type's name ("?" when unknown).
 const char* name(int type);
+/// Repack one row of k values (multiple of 256) from ggml Q6_K (210 B/block) to aligned Q6_KR (288 B/block).
+void repack_q6k_row(const uint8_t* src, uint8_t* dst, int k);
 
 /// The token / window experts (ds4_gguf.cu's MxArgs, with the roles' types): group g = an expert (grp_ptr null: expert g
 /// of the plan, plan_ptr[g] its blob or 0, its entry g, input row 0; else blob grp_ptr[g], entries grp_ent[grp_start[g]

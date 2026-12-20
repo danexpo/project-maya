@@ -2285,7 +2285,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine) {
     else if (fuse_q8 && !mx_d && !lane_parity_on() && iq::gate_up_q8(ia, groups, a.T, sc->hq, sc->hd, s)) {
         fused_h = true;
         if (!fuse_q8_logged.exchange(true, std::memory_order_relaxed))
-            std::fprintf(stderr, "ds4: DS4_IQ_FUSE_Q8=1 active (fused gate_up + SwiGLU + q8_1, NE<=8)\n");
+            std::fprintf(stderr, "ds4: DS4_IQ_FUSE_Q8=1 active (fused gate_up + SwiGLU + q8_1, NE<=5)\n");
     } else iq::gate_up(ia, groups, a.T, s);
     // (rows of picks not on the device: unused)
     if (!fused_h) (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);

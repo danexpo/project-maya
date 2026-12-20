@@ -4328,23 +4328,64 @@ struct Model::Impl {
                 }
             }
         }
+        bool q6r = false;
+        if (!req && lb == gg::iq::kQ6_K && k % 256 == 0 && q6k_repack_want(pre)) {
+            const size_t src_rb = (size_t) (k / 256) * 210;
+            const size_t dst_rb = (size_t) (k / 256) * 288;
+            std::vector<uint8_t> rep((size_t) n * dst_rb);
+            for (int r = 0; r < n; ++r)
+                gg::iq::repack_q6k_row(w.data() + (size_t) r * src_rb, rep.data() + (size_t) r * dst_rb, k);
+            q6k_repack_added.fetch_add((long long) rep.size() - (long long) w.size(), std::memory_order_relaxed);
+            q6k_repack_n.fetch_add(1, std::memory_order_relaxed);
+            w.swap(rep);
+            q6r = true;
+        }
         uint8_t* dp = nullptr;
         if (!dalloc(d, dp, w.size(), err, acct)) return false;
         cudaSetDevice(d.id);
         CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
         m = x3::Mat{};
+<<<<<<< HEAD
         m.fmt = req ? gg::kFmtGG : is_q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
         m.gg_type = req ? rq : lb > 0 ? lb : 0;
+=======
+        m.fmt = req || q6r ? gg::kFmtGG : q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
+        m.gg_type = req ? rq : q6r ? gg::iq::kQ6_KR : lb > 0 ? lb : 0;
+>>>>>>> f6a1924b (ds4: Volta SM70 occupancy bounds, DS4_IQ_DN_RW=4, and opt-in Q6_KR repack)
         m.raw = dp;
         m.k = k;
         m.n = n;
         m.ld = req ? (int) ((size_t) gg::iq::block_bytes(rq) * (size_t) (k / 256))
+<<<<<<< HEAD
                    : is_q8 || lb > 0 ? (int) bytes_out((size_t) k) : k;
+=======
+                   : q6r ? (int) ((size_t) (k / 256) * 288)
+                   : q8 || lb > 0 ? (int) bytes_of((size_t) k) : k;
+>>>>>>> f6a1924b (ds4: Volta SM70 occupancy bounds, DS4_IQ_DN_RW=4, and opt-in Q6_KR repack)
         return true;
     }
     // (MAYA_DS4_DENSE_REQ) the ggml type a dense matrix `pre` is re-quantized to, -1: kept as it is
     double dense_req_saved = 0, dense_req_ms = 0;
     int dense_req_n = 0, dense_req_cached = 0;
+    std::atomic<int> q6k_repack_n{0};
+    std::atomic<long long> q6k_repack_added{0};
+    // DS4_Q6K_REPACK=1: repack attn.wq_b + attn.wo_a from 210 B Q6_K to 288 B aligned Q6_KR (bit-exact Volta DP4A).
+    // DS4_Q6K_REPACK=2: also repack attn.wo_b.  DS4_Q6K_REPACK=3: repack all Q6_K dense matrices.
+    static int q6k_repack_mode() {
+        static const int m = [] {
+            const char* v = std::getenv("MAYA_DS4_Q6K_REPACK");
+            if (v == nullptr) v = std::getenv("DS4_Q6K_REPACK");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        return m;
+    }
+    static bool q6k_repack_want(const std::string& pre) {
+        const int m = q6k_repack_mode();
+        if (m <= 0) return false;
+        if (m >= 3) return true;
+        if (pre.find("attn.wq_b") != std::string::npos || pre.find("attn.wo_a") != std::string::npos) return true;
+        return m >= 2 && pre.find("attn.wo_b") != std::string::npos;
+    }
     std::string dense_req_why;   // (the last reason a matrix stayed Q8_0, logged once)
     // (MAYA_DS4_DENSE_REQ in a config; DS4_DENSE_REQ also taken)
     static const char* dense_req_env(const char* name) {
@@ -4730,7 +4771,9 @@ struct Model::Impl {
                     return align256((size_t) t->shape[0] * (size_t) (t->shape[1] / 32) * gg::kQ8Bytes);
                 return align256(t->bytes / 2);
             }
-            return align256(t->bytes);
+            size_t b = t->bytes;
+            if (t->dtype == "Q6_K" && q6k_repack_want(pre)) b = b / 210 * 288;
+            return align256(b);
         }
         size_t b = 0;
         for (const char* s : {".trellis", ".suh", ".svh"})
@@ -15252,6 +15295,10 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: FITQ F32 -> Q8_0 dense: %d matrices quantized, %.2f GB VRAM saved (opt-in DS4_FITQ_DENSE_Q8=1)\n",
                              fitq_q8_n.load(std::memory_order_relaxed),
                              (double) fitq_q8_saved.load(std::memory_order_relaxed) / 1e9);
+            if (q6k_repack_n.load(std::memory_order_relaxed) > 0 && d.id == devs[0].id)
+                std::fprintf(stderr, "ds4: DS4_Q6K_REPACK=%d: %d Q6_K dense matrices repacked to aligned Q6_KR (+%.2f GB VRAM across GPUs)\n",
+                             q6k_repack_mode(), q6k_repack_n.load(std::memory_order_relaxed),
+                             (double) q6k_repack_added.load(std::memory_order_relaxed) / 1e9);
             char line[384];
             std::snprintf(line, sizeof line,
                           "ds4: CUDA%d layers %s[%d, %d]%s%s%s: weights %.2f GB, experts %.2f GB (%d of %d in VRAM), caches "

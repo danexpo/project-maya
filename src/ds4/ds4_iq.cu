@@ -85,6 +85,7 @@ template <> struct Ty<kIQ1_M> { static constexpr int B = 56, TAB = 2048, MIN = 0
 // the dense matrices' Q6_K (ql[128] the low nibbles, qh[64] the high 2 bits, scales[16] int8 a 16 values, d) and Q8_0
 // (d, then 32 int8: a block of 32 values) - the GEMVs, the FP16 rows and decode_values (maya-mm3's MiniMax quants)
 template <> struct Ty<kQ6_K> { static constexpr int B = 210, TAB = 0, MIN = 0; };
+template <> struct Ty<kQ6_KR> { static constexpr int B = 288, TAB = 0, MIN = 0; };
 template <> struct Ty<kQ8_0> { static constexpr int B = 34, TAB = 0, MIN = 0; };
 // MXFP4 (ds4_gguf.cu's own kernels everywhere else): a block of 32 values, an E8M0 scale then 16 code bytes; the light
 // sets take it too
@@ -451,6 +452,16 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         s.s0 = sc[0];
         s.s1 = sc[1];
         s.d = h2f(b + 208);
+    } else if constexpr (T == kQ6_KR) {   // 32-byte-aligned signed int8 q[256] + int8 sc[16] + f16 d
+        const int4* qp = (const int4*) (b + 32 * ib);
+        const int4 qa = qp[0], qb = qp[1];
+        s.q[0] = qa.x; s.q[1] = qa.y; s.q[2] = qa.z; s.q[3] = qa.w;
+        s.q[4] = qb.x; s.q[5] = qb.y; s.q[6] = qb.z; s.q[7] = qb.w;
+        const int8_t* sc = (const int8_t*) (b + 256 + 2 * ib);
+        s.s0 = sc[0];
+        s.s1 = sc[1];
+        s.d = h2f(b + 272);
+        (void) tab;
     } else if constexpr (T == kQ8_0) {   // a block of 32 (b: block kb), 2-byte aligned
 #pragma unroll
         for (int t = 0; t < 8; ++t) s.q[t] = (int) ld2(b + 2 + 4 * t);
@@ -796,6 +807,12 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, in
 #pragma unroll
         for (int j = 0; j < 8; ++j)
             w[j] = __fmul_rn(dl, (float) ((int) (((ql[j] >> (4 * (qt >> 1))) & 15) | (((qh[j] >> (2 * qt)) & 3) << 4)) - 32));
+    } else if constexpr (T == kQ6_KR) {   // exact d * scale * q from 8-byte-aligned int8 q[256]
+        const uint64_t raw = *reinterpret_cast<const uint64_t*>(b + 32 * ib + 8 * p);
+        const float dl = __fmul_rn(h2f(b + 272), (float) ((const int8_t*) (b + 256 + 2 * ib))[p >> 1]);
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            w[j] = __fmul_rn(dl, (float) (int8_t) ((raw >> (8 * j)) & 0xffu));
     } else if constexpr (T == kQ8_0) {   // (blocks of 32: block kb, not kb >> 3)
         const uint8_t* q8 = row + (size_t) kb * Ty<T>::B;
         const float d = h2f(q8);
@@ -1151,9 +1168,9 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 // Sequential sg/su decode prevents register overlap (0 B spill across NE=1..8); dedicated ne==1 fast path avoids
 // multi-entry loop/SMEM overhead for singleton picks (~75% of verify groups).
 template <int T, int NE>
-__global__ void __launch_bounds__(kThreads) gate_up_q8_kernel(const Args a, int groups,
-                                                              int8_t* __restrict__ out_hq,
-                                                              float* __restrict__ out_hd) {
+__global__ void __launch_bounds__(kThreads, 4) gate_up_q8_kernel(const Args a, int groups,
+                                                                 int8_t* __restrict__ out_hq,
+                                                                 float* __restrict__ out_hd) {
     pdl_wait();
     pdl_trigger();
     __shared__ __align__(16) uint32_t tab[kTabW<T, false>];
@@ -1268,7 +1285,7 @@ __global__ void __launch_bounds__(kThreads) gate_up_q8_kernel(const Args a, int 
 }
 
 template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW, bool PS = false, bool PAIR = false>
-__global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
+__global__ void __launch_bounds__(kThreads, (NE <= 6 && !PS && (T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S || T == kIQ1_S)) ? 4 : 1) down_kernel(const Args a, int groups) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
 #endif
@@ -1720,7 +1737,7 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
 //  the columns' at once - Q6_K 3 blocks an SM with it (attn_output 16384 -> 3072, 5 columns 110 -> 94 us; attn_q_b
 //  1024 -> 16384 51 -> 43 us; Q8_0 8192 -> 3072, 8 columns 83 -> 72 us).  3072-wide rows of 5-6 columns: as before)
 template <int T, int NC, int R, bool WIDE = false, bool HOLD = (NC >= 8)>
-__global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 : 1) mv_rows_kernel(const Jobs J) {
+__global__ void __launch_bounds__(kThreads, T == kQ6_KR ? ((R == 2 && (NC <= 3 || HOLD)) || (R == 4 && NC <= 3) ? 4 : (R == 4 && NC == 4 ? 3 : 1)) : (T == kQ6_K && (NC <= 4 || HOLD) ? 3 : 1)) mv_rows_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
@@ -2048,7 +2065,7 @@ __global__ void __launch_bounds__(kThreads) mv_heads_reg_kernel(const MvJob b0, 
 // only add the idle lanes' +0.0f (the sums never hold -0.0f: an fmaf onto +0.0f and adds of such values can't make
 // one): every output the same bits.  Only Q6_K and Q8_0 (the types Hy4's heads take), n % RW == 0.
 template <int T>
-constexpr bool kMvRows = T == kQ6_K || T == kQ8_0;
+constexpr bool kMvRows = T == kQ6_K || T == kQ6_KR || T == kQ8_0;
 template <int T, int NC, int RW>
 __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0, size_t w_st, size_t xq_st,
                                                                  size_t xd_st, size_t y_st) {
@@ -2288,6 +2305,7 @@ bool tc_ok() {
 #define DS4_IQ_SWITCH_MV(t, F)             \
     switch (t) {                           \
         case kQ6_K: F(kQ6_K); break;       \
+        case kQ6_KR: F(kQ6_KR); break;     \
         case kQ8_0: F(kQ8_0); break;       \
         default: DS4_IQ_SWITCH(t, F)       \
     }
@@ -2526,11 +2544,33 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
                        (int) grid.y);
             return;
         }
+        static const int dn_rw = [] {
+            const char* e = std::getenv("DS4_IQ_DN_RW");
+            return e != nullptr && std::atoi(e) == 4 ? 4 : 2;
+        }();
         static const int dn_rp = [] {
             const char* e = std::getenv("DS4_IQ_DN_RP");
-            return e != nullptr && std::atoi(e) == 4 ? 4 : 1;
+            const int v = e != nullptr ? std::atoi(e) : 1;
+            return v == 4 ? 4 : v == 2 ? 2 : 1;
         }();
-        if (dn_rp == 4 && grid.x % 4 == 0) {
+        if constexpr (NE <= 6) {
+            // Use RW=4 (LPR=8) when n_ff/32 does not divide 16 evenly (e.g. TP2 uneven F=1280 -> 40 sub-blocks),
+            // eliminating 50% idle lanes on the tail iteration; keep RW=2 RP=4 on exact multiples (e.g. F=1024).
+            if (dn_rw == 4 && ((a.n_ff / 32) % 16) != 0 && a.n_embd % (kWarps * 4) == 0) {
+                const unsigned gx4 = (unsigned) (a.n_embd / (kWarps * 4));
+                if (dn_rp >= 2 && gx4 % 2 == 0) {
+                    pdl_launch(down_kernel<T, NE, 2, false, 4>, dim3(gx4 / 2, grid.y), kThreads, 0, s, a, (int) grid.y);
+                    return;
+                }
+                pdl_launch(down_kernel<T, NE, 1, false, 4>, dim3(gx4, grid.y), kThreads, 0, s, a, (int) grid.y);
+                return;
+            }
+            if (dn_rw == 4 && grid.x % 4 == 0) {
+                pdl_launch(down_kernel<T, NE, 4>, dim3(grid.x / 4, grid.y), kThreads, 0, s, a, (int) grid.y);
+                return;
+            }
+        }
+        if (dn_rp >= 4 && grid.x % 4 == 0) {
             pdl_launch(down_kernel<T, NE, 4>, dim3(grid.x / 4, grid.y), kThreads, 0, s, a, (int) grid.y);
             return;
         }
@@ -2567,7 +2607,16 @@ void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
     else if (ne <= 4) launch_dn<T, 4>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_dn<T, 5>(a, grid, s);
     else if (ne <= 6 && ne56()) launch_dn<T, 6>(a, grid, s);
-    else if (ne <= 8) launch_dn<T, 8>(a, grid, s);
+    else if (ne <= 8) {
+        if constexpr (T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S || T == kIQ1_S) {
+            static const bool rw4 = [] {
+                const char* e = std::getenv("DS4_IQ_DN_RW");
+                return e != nullptr && std::atoi(e) == 4;
+            }();
+            if (rw4) { launch_dn<T, 6>(a, grid, s); return; }
+        }
+        launch_dn<T, 8>(a, grid, s);
+    }
     else launch_dn<T, 16>(a, grid, s);
 }
 static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_RM, else 4 on gfx11, 2 on Volta, else 1)
@@ -2970,10 +3019,18 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             }
         }
     }
-    if constexpr (T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
-        int total_n = 0;
-        for (int i = 0; i < nj; ++i) total_n += J.j[i].n;
-        const int R = rows_a_warp(total_n, max_c, T == kQ6_K);
+    if constexpr (T == kQ6_K || T == kQ6_KR || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
+        int total_n = 0, max_k_j = 0;
+        for (int i = 0; i < nj; ++i) {
+            total_n += J.j[i].n;
+            max_k_j = std::max(max_k_j, J.j[i].k);
+        }
+        int R = rows_a_warp(total_n, max_c, T == kQ6_K || T == kQ6_KR);
+        if constexpr (T == kQ6_KR) {
+            static const int env_r = std::getenv("MAYA_IQ_MV_ROWS") ? std::atoi(std::getenv("MAYA_IQ_MV_ROWS")) : 0;
+            if (env_r == 0 && max_k_j >= 4096 && total_n >= 4096) R = 4;
+            else if (env_r == 0 && total_n >= 4096) R = 2;
+        }
         const bool wd = T == kQ8_0 && wide;
         static const int hold_mode_env = [] {
             const char* v = std::getenv("MAYA_IQ_MV_HOLD");
@@ -3005,7 +3062,8 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
 #endif
         }
         bool hold56 = hold_mode == 1;
-        for (int i = 0; hold56 && i < nj; ++i) hold56 = J.j[i].k > 4096 || J.j[i].k <= 1024;
+        if constexpr (T == kQ6_K)
+            for (int i = 0; hold56 && i < nj; ++i) hold56 = J.j[i].k > 4096 || J.j[i].k <= 1024;
         auto hold_occ_wins = [](auto k_hold, auto k_nohold, std::atomic<signed char> (&cache)[64]) -> bool {
             int dev = 0;
             if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -3026,6 +3084,12 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
 #define MR_(NC)                                                                                                         \
     {                                                                                                                   \
         const dim3 g2((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj);                             \
+        if constexpr (T == kQ6_KR && (NC == 4 || NC == 5 || NC == 6)) {                                                 \
+            if (R == 2 && hold_mode != 0) {                                                                             \
+                pdl_launch(mv_rows_kernel<T, NC, 2, false, true>, g2, kThreads, 0, s, J);                               \
+                return;                                                                                                 \
+            }                                                                                                           \
+        }                                                                                                               \
         if constexpr (T == kQ6_K && NC >= 1 && NC <= 6) {                                                               \
             if (hold_mode == 4) {                                                                                       \
                 const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);                               \
@@ -3196,7 +3260,7 @@ void mv_heads_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t 
 
 }  // namespace
 
-bool supported(int t) { return t != kQ6_K && t != kQ8_0 && block_bytes(t) > 0; }
+bool supported(int t) { return t != kQ6_K && t != kQ6_KR && t != kQ8_0 && block_bytes(t) > 0; }
 bool down_supported(int t) { return expert_supported(t); }
 bool expert_supported(int t) { return t == kQ6_K || t == kQ8_0 || supported(t); }
 bool mv_supported(int t) { return block_bytes(t) > 0; }
@@ -3204,6 +3268,7 @@ bool mv_supported(int t) { return block_bytes(t) > 0; }
 int block_bytes(int t) {
     switch (t) {
         case kQ6_K: return Ty<kQ6_K>::B;
+        case kQ6_KR: return Ty<kQ6_KR>::B;
         case kQ8_0: return Ty<kQ8_0>::B;
         case kIQ2_XXS: return Ty<kIQ2_XXS>::B;
         case kIQ2_XS: return Ty<kIQ2_XS>::B;
@@ -3225,6 +3290,7 @@ int block_bytes(int t) {
 const char* name(int t) {
     switch (t) {
         case kQ6_K: return "Q6_K";
+        case kQ6_KR: return "Q6_KR";
         case kQ8_0: return "Q8_0";
         case kIQ2_XXS: return "IQ2_XXS";
         case kIQ2_XS: return "IQ2_XS";
@@ -3240,6 +3306,28 @@ const char* name(int t) {
         case kIQ1_M: return "IQ1_M";
         case kIQ4_NL: return "IQ4_NL";
         default: return "?";
+    }
+}
+
+void repack_q6k_row(const uint8_t* src, uint8_t* dst, int k) {
+    const int nb = k / 256;
+    for (int bi = 0; bi < nb; ++bi) {
+        const uint8_t* sb = src + (size_t) bi * 210;
+        uint8_t* db = dst + (size_t) bi * 288;
+        int8_t* q = (int8_t*) db;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int hf = ib >> 2, qt = ib & 3;
+            const uint8_t* ql = sb + 64 * hf + 32 * (qt & 1);
+            const uint8_t* qh = sb + 128 + 32 * hf;
+            int8_t* qo = q + 32 * ib;
+            for (int j = 0; j < 32; ++j) {
+                const int v = ((ql[j] >> (4 * (qt >> 1))) & 15) | (((qh[j] >> (2 * qt)) & 3) << 4);
+                qo[j] = (int8_t) (v - 32);
+            }
+        }
+        std::memcpy(db + 256, sb + 192, 16);
+        std::memcpy(db + 272, sb + 208, 2);
+        std::memset(db + 274, 0, 14);
     }
 }
 
@@ -3288,9 +3376,7 @@ bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cu
         else if (ne_max == 2) pdl_launch(gate_up_q8_kernel<T, 2>, grid, kThreads, 0, s, a, groups, hq, hd);             \
         else if (ne_max == 3) pdl_launch(gate_up_q8_kernel<T, 3>, grid, kThreads, 0, s, a, groups, hq, hd);             \
         else if (ne_max == 4) pdl_launch(gate_up_q8_kernel<T, 4>, grid, kThreads, 0, s, a, groups, hq, hd);             \
-        else if (ne_max == 5) pdl_launch(gate_up_q8_kernel<T, 5>, grid, kThreads, 0, s, a, groups, hq, hd);             \
-        else if (ne_max == 6) pdl_launch(gate_up_q8_kernel<T, 6>, grid, kThreads, 0, s, a, groups, hq, hd);             \
-        else pdl_launch(gate_up_q8_kernel<T, 8>, grid, kThreads, 0, s, a, groups, hq, hd);                              \
+        else pdl_launch(gate_up_q8_kernel<T, 5>, grid, kThreads, 0, s, a, groups, hq, hd);                               \
         return true;                                                                                                    \
     } while (0)
     switch (a.tg) {

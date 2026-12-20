@@ -1894,7 +1894,7 @@ void bench_win(cudaStream_t s) {
         CU(cudaMalloc(&big, (size_t) NS * n_exp * E.blob));
         for (int c = 0; c < NS; ++c)
             CU(cudaMemcpy(big + (size_t) c * n_exp * E.blob, E.dev, (size_t) n_exp * E.blob, cudaMemcpyDeviceToDevice));
-        for (int T : {3, 6}) {
+        for (int T : {1, 3, 6}) {
             // Realistic routing: ~75% singleton experts, ~20% 2-token, ~5% 3-token
             std::vector<int> pick((size_t) T * 8, 0);
             std::vector<float> pw((size_t) T * 8, 0.16f);
@@ -1964,6 +1964,153 @@ void bench_win(cudaStream_t s) {
             cudaFree(dpw), cudaFree(dcpu), cudaFree(dwh), cudaFree(dpart), cudaFree(dwo);
         }
         cudaFree(big); cudaFree(E.dev);
+    }
+    cudaEventDestroy(a); cudaEventDestroy(b);
+}
+
+void bench_q6k(cudaStream_t s) {
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    // 1) Bit-exact parity test: Q6_K vs Q6_KR on mv (NC=1,3,4,6,8) and f16_rows
+    {
+        const int K = 1280, N = 256;
+        const size_t rb_orig = gg::iq::row_bytes(gg::iq::kQ6_K, K);
+        const size_t rb_rep = gg::iq::row_bytes(gg::iq::kQ6_KR, K);
+        std::vector<uint8_t> h_orig((size_t) N * rb_orig), h_rep((size_t) N * rb_rep);
+        uint32_t rng = 0x12345678u;
+        auto nxt = [&] { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        for (int r = 0; r < N; ++r) {
+            uint8_t* row = h_orig.data() + (size_t) r * rb_orig;
+            for (int bi = 0; bi < K / 256; ++bi) {
+                uint8_t* blk = row + (size_t) bi * 210;
+                for (int i = 0; i < 208; ++i) blk[i] = (uint8_t) (nxt() & 0xffu);
+                // Safe finite FP16 d in [0.002, 0.05]
+                uint16_t d = (uint16_t) (0x2000u + (nxt() & 0x07ffu));
+                std::memcpy(blk + 208, &d, 2);
+            }
+            gg::iq::repack_q6k_row(row, h_rep.data() + (size_t) r * rb_rep, K);
+        }
+        uint8_t *d_orig = dev(h_orig), *d_rep = dev(h_rep);
+        // f16_rows bit-exact parity
+        uint16_t *df0 = nullptr, *df1 = nullptr;
+        CU(cudaMalloc(&df0, (size_t) N * K * 2));
+        CU(cudaMalloc(&df1, (size_t) N * K * 2));
+        if (!gg::iq::f16_rows(gg::iq::kQ6_K, d_orig, K, N, df0, K, s) ||
+            !gg::iq::f16_rows(gg::iq::kQ6_KR, d_rep, K, N, df1, K, s)) {
+            std::printf("FAIL f16_rows Q6_K/Q6_KR\n"); ++g_fail;
+        }
+        CU(cudaStreamSynchronize(s));
+        auto f0 = host(df0, (size_t) N * K), f1 = host(df1, (size_t) N * K);
+        int fdiff = 0;
+        for (size_t i = 0; i < f0.size(); ++i) if (f0[i] != f1[i]) ++fdiff;
+        std::printf("Q6_KR f16_rows parity: %d / %zu diffs\n", fdiff, f0.size());
+        if (fdiff != 0) ++g_fail;
+        cudaFree(df0); cudaFree(df1);
+
+        // mv bit-exact parity for NC=1,3,4,6,8
+        std::vector<int8_t> hxq((size_t) 8 * K);
+        std::vector<float> hxd((size_t) 8 * (K / 32));
+        for (auto& v : hxq) v = (int8_t) ((int) (nxt() % 200) - 100);
+        for (auto& v : hxd) v = ((float) (nxt() % 1000) - 500.0f) * 1e-4f;
+        int8_t* dxq = dev(hxq);
+        float* dxd = dev(hxd);
+        float *dy0 = dev(std::vector<float>((size_t) 8 * N, 0.0f)), *dy1 = dev(std::vector<float>((size_t) 8 * N, 0.0f));
+        for (int nc : {1, 3, 4, 6, 8}) {
+            gg::iq::MvJob j0{}, j1{};
+            j0.type = gg::iq::kQ6_K;  j0.w = d_orig; j0.ld = rb_orig; j0.k = K; j0.n = N; j0.ncol = nc;
+            j0.xq = dxq; j0.xd = dxd; j0.y = dy0; j0.ycs = N; j0.alpha = 1.0f;
+            j1 = j0; j1.type = gg::iq::kQ6_KR; j1.w = d_rep; j1.ld = rb_rep; j1.y = dy1;
+            if (!gg::iq::mv(&j0, 1, s) || !gg::iq::mv(&j1, 1, s)) {
+                std::printf("FAIL mv Q6_K/Q6_KR nc=%d\n", nc); ++g_fail;
+            }
+            CU(cudaStreamSynchronize(s));
+            auto y0 = host(dy0, (size_t) nc * N), y1 = host(dy1, (size_t) nc * N);
+            int ndiff = 0; float md = 0.0f;
+            for (size_t i = 0; i < y0.size(); ++i) {
+                float d0 = std::fabs(y0[i] - y1[i]);
+                if (d0 > md) md = d0;
+                if (std::memcmp(&y0[i], &y1[i], 4) != 0) ++ndiff;
+            }
+            std::printf("Q6_KR mv parity nc=%d: %d / %zu bit diffs (max_diff=%.3e)\n", nc, ndiff, y0.size(), md);
+            if (ndiff != 0) ++g_fail;
+        }
+        cudaFree(dxq); cudaFree(dxd); cudaFree(dy0); cudaFree(dy1);
+        cudaFree(d_orig); cudaFree(d_rep);
+    }
+
+    // 2) Microbenchmark DeepSeek V4.1 TP=2 Q6_K dense shapes (4-copy L2-busting pool)
+    struct Shape { const char* label; int nj; int K; int N; };
+    const Shape shapes[] = {
+        {"wq_b   1x(1280->16384)", 1, 1280, 16384},
+        {"wo_a   4x(4096->1024) ", 4, 4096, 1024},
+        {"wo_b   1x(4096->5120) ", 1, 4096, 5120},
+    };
+    constexpr int NS = 4;
+    for (const Shape& sh : shapes) {
+        const size_t rb0 = gg::iq::row_bytes(gg::iq::kQ6_K, sh.K);
+        const size_t rb1 = gg::iq::row_bytes(gg::iq::kQ6_KR, sh.K);
+        const size_t mat0 = (size_t) sh.nj * (size_t) sh.N * rb0;
+        const size_t mat1 = (size_t) sh.nj * (size_t) sh.N * rb1;
+        uint8_t *dw0 = nullptr, *dw1 = nullptr;
+        CU(cudaMalloc(&dw0, (size_t) NS * mat0));
+        CU(cudaMalloc(&dw1, (size_t) NS * mat1));
+        CU(cudaMemset(dw0, 0x3c, (size_t) NS * mat0));
+        CU(cudaMemset(dw1, 0x15, (size_t) NS * mat1));
+        int8_t* dxq = dev(std::vector<int8_t>((size_t) 8 * sh.nj * sh.K, (int8_t) 7));
+        float* dxd = dev(std::vector<float>((size_t) 8 * sh.nj * (sh.K / 32), 0.01f));
+        float* dy = dev(std::vector<float>((size_t) 8 * sh.nj * sh.N, 0.0f));
+        for (int nc : {1, 3, 6}) {
+            auto run_mv = [&](int ty, uint8_t* dw, size_t rb, size_t mat) {
+                gg::iq::MvJob jobs[4];
+                auto go = [&](int turn) {
+                    const uint8_t* base = dw + (size_t) (turn % NS) * mat;
+                    for (int j = 0; j < sh.nj; ++j) {
+                        jobs[j] = gg::iq::MvJob{};
+                        jobs[j].type = ty;
+                        jobs[j].w = base + (size_t) j * (size_t) sh.N * rb;
+                        jobs[j].ld = rb;
+                        jobs[j].k = sh.K; jobs[j].n = sh.N; jobs[j].ncol = nc;
+                        jobs[j].xq = dxq + (size_t) j * 8 * sh.K;
+                        jobs[j].xd = dxd + (size_t) j * 8 * (sh.K / 32);
+                        jobs[j].y = dy + (size_t) j * 8 * sh.N;
+                        jobs[j].ycs = sh.N; jobs[j].alpha = 1.0f;
+                    }
+                    gg::iq::mv(jobs, sh.nj, s);
+                };
+                for (int i = 0; i < 4; ++i) go(i);
+                CU(cudaStreamSynchronize(s));
+                cudaEventRecord(a, s);
+                for (int i = 0; i < 80; ++i) go(i);
+                cudaEventRecord(b, s);
+                CU(cudaEventSynchronize(b));
+                float ms = 0; cudaEventElapsedTime(&ms, a, b);
+                return ms * 1000.0f / 80.0f;
+            };
+            const float us0 = run_mv(gg::iq::kQ6_K, dw0, rb0, mat0);
+            const float us1 = run_mv(gg::iq::kQ6_KR, dw1, rb1, mat1);
+            std::printf("mv  %s nc=%d: Q6_K %6.1f us (%4.0f GB/s) -> Q6_KR %6.1f us (%4.0f GB/s)  [%+.1f%%]\n",
+                        sh.label, nc, us0, (double) mat0 / (us0 * 1e-6) / 1e9,
+                        us1, (double) mat1 / (us1 * 1e-6) / 1e9, (us0 / us1 - 1.0f) * 100.0f);
+        }
+        // f16_rows prefill dequant bench
+        uint16_t* df16 = nullptr;
+        CU(cudaMalloc(&df16, (size_t) sh.N * sh.K * 2));
+        auto run_f16 = [&](int ty, uint8_t* dw, size_t mat) {
+            for (int i = 0; i < 4; ++i) gg::iq::f16_rows(ty, dw + (size_t) (i % NS) * mat, sh.K, sh.N, df16, sh.K, s);
+            CU(cudaStreamSynchronize(s));
+            cudaEventRecord(a, s);
+            for (int i = 0; i < 60; ++i) gg::iq::f16_rows(ty, dw + (size_t) (i % NS) * mat, sh.K, sh.N, df16, sh.K, s);
+            cudaEventRecord(b, s);
+            CU(cudaEventSynchronize(b));
+            float ms = 0; cudaEventElapsedTime(&ms, a, b);
+            return ms * 1000.0f / 60.0f;
+        };
+        const float f0 = run_f16(gg::iq::kQ6_K, dw0, mat0);
+        const float f1 = run_f16(gg::iq::kQ6_KR, dw1, mat1);
+        std::printf("f16 %s     : Q6_K %6.1f us -> Q6_KR %6.1f us  [%+.1f%%]\n",
+                    sh.label, f0, f1, (f0 / f1 - 1.0f) * 100.0f);
+        cudaFree(df16); cudaFree(dxq); cudaFree(dxd); cudaFree(dy); cudaFree(dw0); cudaFree(dw1);
     }
     cudaEventDestroy(a); cudaEventDestroy(b);
 }
@@ -4069,6 +4216,10 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench-win") == 0) {
         bench_win(s);
+        return g_fail ? 1 : 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--bench-q6k") == 0) {
+        bench_q6k(s);
         return g_fail ? 1 : 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench-q") == 0) {   // [a type name's part: those pairs' token experts]
