@@ -1148,6 +1148,8 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 // the sums RW 2's lanes lane and lane + 8 make - added, then lanes_sum<4>: RW 2's tree (its xor-8 step that add), the
 // same bits as RW 2 with half the lanes a row (DS4 2304-wide down: 72 sub-blocks were 5 for lanes 0-7 and 4 for 8-15)
 // Fused gate_up + clamped SwiGLU + direct q8_1 quantization (32 contiguous rows per CTA, SMEM codebook amortized 4x).
+// Sequential sg/su decode prevents register overlap (0 B spill across NE=1..8); dedicated ne==1 fast path avoids
+// multi-entry loop/SMEM overhead for singleton picks (~75% of verify groups).
 template <int T, int NE>
 __global__ void __launch_bounds__(kThreads) gate_up_q8_kernel(const Args a, int groups,
                                                               int8_t* __restrict__ out_hq,
@@ -1174,36 +1176,82 @@ __global__ void __launch_bounds__(kThreads) gate_up_q8_kernel(const Args a, int 
             xr[threadIdx.x] = a.grp_ptr != nullptr ? e >> 3 : 0;
         }
         __syncthreads();
-        for (int p = 0; p < 4; ++p) {
-            const int local_r = p * 8 + warp;
-            const int row = bx * 32 + local_r;
-            if (row >= a.n_ff) continue;
-            const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
-            const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
-            float ag[NE], au[NE];
+        if (ne == 1) {
+            const int x0 = xr[0];
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int local_r = p * 8 + warp;
+                const int row = bx * 32 + local_r;
+                if (row >= a.n_ff) continue;
+                const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
+                const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
+                float ag0 = 0.0f, au0 = 0.0f;
+                Ahead<T, false, false> pg, pu;
+                for (int kb = lane; kb < nsb; kb += 32) {
+                    const int4* xp = (const int4*) (a.xq + (size_t) x0 * a.n_embd + (size_t) kb * 32);
+                    const int4 xa = xp[0], xb = xp[1];
+                    const float dx = a.xd[(size_t) x0 * nsb + kb];
+                    {
+                        Sub sg;
+                        pg.get(g, kb, tab, sg);
+                        ag0 = fma_no_contract(dx, sub_dot<T, kMinG>(sg, xa, xb), ag0);
+                    }
+                    {
+                        Sub su;
+                        pu.get(u, kb, tab, su);
+                        au0 = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), au0);
+                    }
+                }
+                const float gv = lanes_sum<1>(ag0), uv = lanes_sum<1>(au0);
+                if (lane == 0) sh_h[0][local_r] = act_out<0>(gv, uv, a.limit, a.pexp);
+            }
+        } else if constexpr (NE > 1) {
+#pragma unroll 1
+            for (int p = 0; p < 4; ++p) {
+                const int local_r = p * 8 + warp;
+                const int row = bx * 32 + local_r;
+                if (row >= a.n_ff) continue;
+                const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
+                const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
+                float ag[NE], au[NE];
 #pragma unroll
-            for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
-            Ahead<T, false, false> pg, pu;
-            for (int kb = lane; kb < nsb; kb += 32) {
-                Sub sg, su;
-                pg.get(g, kb, tab, sg);
-                pu.get(u, kb, tab, su);
+                for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
+                Ahead<T, false, false> pg, pu;
+                for (int kb = lane; kb < nsb; kb += 32) {
+                    {
+                        Sub sg;
+                        pg.get(g, kb, tab, sg);
+#pragma unroll
+                        for (int i = 0; i < NE; ++i)
+                            if (i < ne) {
+                                const int xi = xr[i];
+                                const int4* xp = (const int4*) (a.xq + (size_t) xi * a.n_embd + (size_t) kb * 32);
+                                const int4 xa = xp[0], xb = xp[1];
+                                const float dx = a.xd[(size_t) xi * nsb + kb];
+                                ag[i] = fma_no_contract(dx, sub_dot<T, kMinG>(sg, xa, xb), ag[i]);
+                            }
+                    }
+                    {
+                        Sub su;
+                        pu.get(u, kb, tab, su);
+#pragma unroll
+                        for (int i = 0; i < NE; ++i)
+                            if (i < ne) {
+                                const int xi = xr[i];
+                                const int4* xp = (const int4*) (a.xq + (size_t) xi * a.n_embd + (size_t) kb * 32);
+                                const int4 xa = xp[0], xb = xp[1];
+                                const float dx = a.xd[(size_t) xi * nsb + kb];
+                                au[i] = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), au[i]);
+                            }
+                    }
+                }
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
-                        const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
-                        const int4 xa = xp[0], xb = xp[1];
-                        const float dx = a.xd[(size_t) xr[i] * nsb + kb];
-                        ag[i] = fma_no_contract(dx, sub_dot<T, kMinG>(sg, xa, xb), ag[i]);
-                        au[i] = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), au[i]);
+                        const float gv = lanes_sum<1>(ag[i]), uv = lanes_sum<1>(au[i]);
+                        if (lane == 0) sh_h[i][local_r] = act_out<0>(gv, uv, a.limit, a.pexp);
                     }
             }
-#pragma unroll
-            for (int i = 0; i < NE; ++i)
-                if (i < ne) {
-                    const float gv = lanes_sum<1>(ag[i]), uv = lanes_sum<1>(au[i]);
-                    if (lane == 0) sh_h[i][local_r] = act_out<0>(gv, uv, a.limit, a.pexp);
-                }
         }
         __syncthreads();
         if (warp < ne) {
@@ -1252,46 +1300,78 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
             __syncthreads();
             if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
             __syncthreads();
-            for (int p = 0; p < RP; ++p) {
-                const int row = ((bx * RP + p) * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
-                if (row >= a.n_embd) continue;
-                const uint8_t* d = blob + a.tr[2] + (size_t) row * rb;
-                float ad[NE], bd[NE];
+            if (ne == 1) {
+                const int e0 = es[0];
+#pragma unroll 1
+                for (int p = 0; p < RP; ++p) {
+                    const int row = ((bx * RP + p) * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
+                    if (row >= a.n_embd) continue;
+                    const uint8_t* d = blob + a.tr[2] + (size_t) row * rb;
+                    float ad0 = 0.0f, bd0 = 0.0f;
+                    bool odd = false;
+                    Ahead<T, AH, CT> pd;
+                    if (lane < nsb) pd.load(d, lane);
+                    for (int kb = lane; kb < nsb; kb += LPR) {
+                        Ahead<T, AH, CT> nd = pd;
+                        if (kb + LPR < nsb) nd.load(d, kb + LPR);
+                        Sub sd;
+                        pd.get(d, kb, tab, sd);
+                        pd = nd;
+                        const int4* hp = (const int4*) (a.hq + (size_t) e0 * a.n_ff + (size_t) kb * 32);
+                        const int4 ha = hp[0], hb = hp[1];
+                        if (PAIR && odd)
+                            bd0 = fma_no_contract(a.hd[(size_t) e0 * nsb + kb], sub_dot<T, kMinDN>(sd, ha, hb), bd0);
+                        else
+                            ad0 = fma_no_contract(a.hd[(size_t) e0 * nsb + kb], sub_dot<T, kMinDN>(sd, ha, hb), ad0);
+                        if constexpr (PAIR) odd = !odd;
+                    }
+                    if constexpr (PAIR) ad0 = fadd_no_fma(ad0, bd0);
+                    const float v = lanes_sum<RW>(ad0);
+                    if (lane == 0) a.part[(size_t) e0 * a.n_embd + row] = v;
+                }
+            } else if constexpr (NE > 1) {
+#pragma unroll 1
+                for (int p = 0; p < RP; ++p) {
+                    const int row = ((bx * RP + p) * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
+                    if (row >= a.n_embd) continue;
+                    const uint8_t* d = blob + a.tr[2] + (size_t) row * rb;
+                    float ad[NE], bd[NE];
 #pragma unroll
-                for (int i = 0; i < NE; ++i) ad[i] = bd[i] = 0.0f;
-                bool odd = false;
-                Ahead<T, AH, CT> pd;
-                if (lane < nsb) pd.load(d, lane);
-                for (int kb = lane; kb < nsb; kb += LPR) {
-                    Ahead<T, AH, CT> nd = pd;
-                    if (kb + LPR < nsb) nd.load(d, kb + LPR);
-                    Sub sd;
-                    pd.get(d, kb, tab, sd);
-                    pd = nd;
+                    for (int i = 0; i < NE; ++i) ad[i] = bd[i] = 0.0f;
+                    bool odd = false;
+                    Ahead<T, AH, CT> pd;
+                    if (lane < nsb) pd.load(d, lane);
+                    for (int kb = lane; kb < nsb; kb += LPR) {
+                        Ahead<T, AH, CT> nd = pd;
+                        if (kb + LPR < nsb) nd.load(d, kb + LPR);
+                        Sub sd;
+                        pd.get(d, kb, tab, sd);
+                        pd = nd;
+#pragma unroll
+                        for (int i = 0; i < NE; ++i)
+                            if (i < ne) {
+                                const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) kb * 32);
+                                const int4 ha = hp[0], hb = hp[1];
+                                if (PAIR && odd)
+                                    bd[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T, kMinDN>(sd, ha, hb),
+                                                            bd[i]);
+                                else
+                                    ad[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T, kMinDN>(sd, ha, hb),
+                                                            ad[i]);
+                            }
+                        if constexpr (PAIR) odd = !odd;
+                    }
+                    if constexpr (PAIR) {
+#pragma unroll
+                        for (int i = 0; i < NE; ++i) ad[i] = fadd_no_fma(ad[i], bd[i]);
+                    }
 #pragma unroll
                     for (int i = 0; i < NE; ++i)
                         if (i < ne) {
-                            const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) kb * 32);
-                            const int4 ha = hp[0], hb = hp[1];
-                            if (PAIR && odd)
-                                bd[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T, kMinDN>(sd, ha, hb),
-                                                        bd[i]);
-                            else
-                                ad[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T, kMinDN>(sd, ha, hb),
-                                                        ad[i]);
+                            const float v = lanes_sum<RW>(ad[i]);
+                            if (lane == 0) a.part[(size_t) es[i] * a.n_embd + row] = v;
                         }
-                    if constexpr (PAIR) odd = !odd;
                 }
-                if constexpr (PAIR) {
-#pragma unroll
-                    for (int i = 0; i < NE; ++i) ad[i] = fadd_no_fma(ad[i], bd[i]);
-                }
-#pragma unroll
-                for (int i = 0; i < NE; ++i)
-                    if (i < ne) {
-                        const float v = lanes_sum<RW>(ad[i]);
-                        if (lane == 0) a.part[(size_t) es[i] * a.n_embd + row] = v;
-                    }
             }
         }
     }
@@ -2446,6 +2526,14 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
                        (int) grid.y);
             return;
         }
+        static const int dn_rp = [] {
+            const char* e = std::getenv("DS4_IQ_DN_RP");
+            return e != nullptr && std::atoi(e) == 4 ? 4 : 1;
+        }();
+        if (dn_rp == 4 && grid.x % 4 == 0) {
+            pdl_launch(down_kernel<T, NE, 4>, dim3(grid.x / 4, grid.y), kThreads, 0, s, a, (int) grid.y);
+            return;
+        }
     }
     pdl_launch(down_kernel<T, NE>, grid, kThreads, 0, s, a, (int) grid.y);
 }
@@ -3190,7 +3278,8 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 }
 
 bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cudaStream_t s) {
-    if (a.act != 0 || a.tg != a.tu || a.n_ff % 32 != 0 || ne_max < 1 || ne_max > 4 || hq == nullptr || hd == nullptr)
+    if (a.act != 0 || (a.tu != 0 && a.tg != a.tu) || a.n_ff % 32 != 0 || ne_max < 1 || ne_max > 8 || hq == nullptr ||
+        hd == nullptr)
         return false;
     const dim3 grid((unsigned) (a.n_ff / 32), (unsigned) groups);
 #define GUQ8_NE(T)                                                                                                      \
@@ -3198,7 +3287,10 @@ bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cu
         if (ne_max <= 1) pdl_launch(gate_up_q8_kernel<T, 1>, grid, kThreads, 0, s, a, groups, hq, hd);                  \
         else if (ne_max == 2) pdl_launch(gate_up_q8_kernel<T, 2>, grid, kThreads, 0, s, a, groups, hq, hd);             \
         else if (ne_max == 3) pdl_launch(gate_up_q8_kernel<T, 3>, grid, kThreads, 0, s, a, groups, hq, hd);             \
-        else pdl_launch(gate_up_q8_kernel<T, 4>, grid, kThreads, 0, s, a, groups, hq, hd);                              \
+        else if (ne_max == 4) pdl_launch(gate_up_q8_kernel<T, 4>, grid, kThreads, 0, s, a, groups, hq, hd);             \
+        else if (ne_max == 5) pdl_launch(gate_up_q8_kernel<T, 5>, grid, kThreads, 0, s, a, groups, hq, hd);             \
+        else if (ne_max == 6) pdl_launch(gate_up_q8_kernel<T, 6>, grid, kThreads, 0, s, a, groups, hq, hd);             \
+        else pdl_launch(gate_up_q8_kernel<T, 8>, grid, kThreads, 0, s, a, groups, hq, hd);                              \
         return true;                                                                                                    \
     } while (0)
     switch (a.tg) {

@@ -1792,6 +1792,182 @@ void bench_set(cudaStream_t s, int R, bool iq1s = false) {
     if (x16) cudaFree(x16);
 }
 
+
+void bench_win(cudaStream_t s) {
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    const int D = 5120;
+    const int types[] = {gg::iq::kIQ2_XXS, gg::iq::kIQ1_S, gg::iq::kIQ2_XS, gg::iq::kIQ2_S};
+    // Parity check: DS4_IQ_FUSE_Q8=1 vs moe_gate_up + moe_down (under DS4_IQ_Q8K=0) across FF=1024,1280 and T=1..6
+    for (int ty : types) {
+        for (int F : {1024, 1280}) {
+            const int n_exp = 16;
+            QExperts E = make_q(D, F, n_exp, ty, ty);
+            for (int T : {1, 2, 3, 4, 5, 6}) {
+                const int k = 6;
+                std::mt19937 r2(123 + T * 7 + F);
+                auto fr = [&](float amp) { return std::uniform_real_distribution<float>(-amp, amp)(r2); };
+                std::vector<int> pick((size_t) T * 8, 0);
+                std::vector<float> pw((size_t) T * 8, 0.0f);
+                std::vector<unsigned long long> pp((size_t) T * 8, 0ull);
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < k; ++i) {
+                        pick[t * 8 + i] = (t * 3 + i * 2) % n_exp;
+                        pw[t * 8 + i] = 0.2f + 0.05f * fr(1.0f);
+                        pp[t * 8 + i] = (unsigned long long) (E.dev + (size_t) pick[t * 8 + i] * E.blob);
+                    }
+                std::vector<float> x((size_t) T * D), sh((size_t) T * D);
+                for (auto& v : x) v = fr(1.0f);
+                for (auto& v : sh) v = fr(0.1f);
+                float *dx = dev(x), *dsh = dev(sh), *dpw = dev(pw);
+                unsigned long long* dpp = dev(pp);
+                // Reference via moe_gate_up + moe_down (uses gate_up_kernel + q8_quant when DS4_IQ_Q8K=0)
+                float* dh = dev(std::vector<float>((size_t) 8 * F));
+                float* dout = dev(std::vector<float>(D));
+                std::vector<float> ref;
+                for (int t = 0; t < T; ++t) {
+                    x3::MoeArgs ma;
+                    ma.plan_ptr = dpp + t * 8;
+                    ma.plan_w = dpw + t * 8;
+                    ma.lay = E.lay; ma.k = k; ma.n_embd = D; ma.n_ff = F; ma.limit = 10.0f;
+                    gg::moe_gate_up(ma, dx + (size_t) t * D, dh, s);
+                    gg::moe_down(ma, dh, dsh + (size_t) t * D, dout, s);
+                    CU(cudaStreamSynchronize(s));
+                    auto o = host(dout, (size_t) D);
+                    ref.insert(ref.end(), o.begin(), o.end());
+                }
+                // win_experts
+                std::vector<unsigned long long> gptr;
+                std::vector<int> gstart, gent;
+                for (int x0 = 0; x0 < n_exp; ++x0) {
+                    std::vector<int> ents;
+                    for (int t = 0; t < T; ++t)
+                        for (int i = 0; i < k; ++i)
+                            if (pick[t * 8 + i] == x0) ents.push_back(t * 8 + i);
+                    if (ents.empty()) continue;
+                    gptr.push_back((unsigned long long) (E.dev + (size_t) x0 * E.blob));
+                    gstart.push_back((int) gent.size());
+                    for (int e : ents) gent.push_back(e);
+                }
+                gstart.push_back((int) gent.size());
+                std::vector<int> ng(1, (int) gptr.size()), cflag(T, 0);
+                unsigned long long* dgp = dev(gptr);
+                int *dgs = dev(gstart), *dge = dev(gent), *dng = dev(ng), *dflag = dev(cflag);
+                float* dcpu = dev(std::vector<float>((size_t) T * D, 0.0f));
+                float* dwh = dev(std::vector<float>((size_t) T * 8 * F));
+                float* dpart = dev(std::vector<float>((size_t) T * 8 * D));
+                float* dwo = dev(std::vector<float>((size_t) T * D));
+                x3::WinArgs w;
+                w.grp_ptr = dgp; w.grp_start = dgs; w.grp_ent = dge; w.n_groups = dng;
+                w.plan_ptr = dpp; w.plan_w = dpw; w.cpu_part = dcpu; w.cpu_stride = D; w.cpu_flag = dflag;
+                w.x = dx; w.x_stride = D; w.h = dwh; w.part = dpart; w.sh_out = dsh; w.out = dwo; w.out_stride = D;
+                w.lay = E.lay; w.T = T; w.k = k; w.n_embd = D; w.n_ff = F; w.limit = 10.0f;
+                if (!gg::win_experts(w, s)) { std::printf("FAIL win_experts %s F=%d T=%d\n", tn(ty), F, T); ++g_fail; }
+                CU(cudaStreamSynchronize(s));
+                auto got = host(dwo, (size_t) T * D);
+                float max_diff = 0.0f;
+                int ndiff = 0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    float d0 = std::fabs(got[i] - ref[i]);
+                    if (d0 > max_diff) max_diff = d0;
+                    if (std::memcmp(&got[i], &ref[i], 4) != 0) ++ndiff;
+                }
+                if (ndiff != 0) {
+                    std::printf("PARITY %s F=%d T=%d: ndiff=%d/%zu max_diff=%.3e\n", tn(ty), F, T, ndiff, ref.size(), max_diff);
+                }
+                cudaFree(dgp), cudaFree(dgs), cudaFree(dge), cudaFree(dng), cudaFree(dflag), cudaFree(dcpu);
+                cudaFree(dwh), cudaFree(dpart), cudaFree(dwo), cudaFree(dh), cudaFree(dout);
+                cudaFree(dx), cudaFree(dsh), cudaFree(dpw), cudaFree(dpp);
+            }
+            cudaFree(E.dev);
+        }
+    }
+    std::printf("win_experts parity sweep done (fail=%d)\n", g_fail);
+    // Microbenchmark realistic TP2 win_experts (D=5120, F=1280, 8-copy L2-busting pool)
+    const int F = 1280, k = 6;
+    for (int ty : types) {
+        const int n_exp = 28;
+        QExperts E = make_q(D, F, n_exp, ty, ty);
+        constexpr int NS = 4;
+        uint8_t* big = nullptr;
+        CU(cudaMalloc(&big, (size_t) NS * n_exp * E.blob));
+        for (int c = 0; c < NS; ++c)
+            CU(cudaMemcpy(big + (size_t) c * n_exp * E.blob, E.dev, (size_t) n_exp * E.blob, cudaMemcpyDeviceToDevice));
+        for (int T : {3, 6}) {
+            // Realistic routing: ~75% singleton experts, ~20% 2-token, ~5% 3-token
+            std::vector<int> pick((size_t) T * 8, 0);
+            std::vector<float> pw((size_t) T * 8, 0.16f);
+            int next_e = 0;
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < k; ++i) {
+                    if (t > 0 && i == 0) pick[t * 8 + i] = 0;              // shared hot expert (multiplicity T)
+                    else if (t > 0 && i == 1 && (t & 1)) pick[t * 8 + i] = 1 + (t >> 1); // multiplicity 2
+                    else pick[t * 8 + i] = (next_e++) % n_exp;
+                }
+            std::vector<unsigned long long*> dpp_s(NS), dgp_s(NS);
+            int ngrp = 0;
+            std::vector<int> gstart, gent;
+            for (int x0 = 0; x0 < n_exp; ++x0) {
+                std::vector<int> ents;
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < k; ++i)
+                        if (pick[t * 8 + i] == x0) ents.push_back(t * 8 + i);
+                if (ents.empty()) continue;
+                gstart.push_back((int) gent.size());
+                for (int e : ents) gent.push_back(e);
+                ++ngrp;
+            }
+            gstart.push_back((int) gent.size());
+            for (int c = 0; c < NS; ++c) {
+                std::vector<unsigned long long> pp((size_t) T * 8, 0ull), gp;
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < k; ++i)
+                        pp[t * 8 + i] = (unsigned long long) (big + ((size_t) c * n_exp + pick[t * 8 + i]) * E.blob);
+                for (int x0 = 0; x0 < n_exp; ++x0) {
+                    bool any = false;
+                    for (int t = 0; t < T; ++t)
+                        for (int i = 0; i < k; ++i)
+                            if (pick[t * 8 + i] == x0) any = true;
+                    if (any) gp.push_back((unsigned long long) (big + ((size_t) c * n_exp + x0) * E.blob));
+                }
+                dpp_s[c] = dev(pp);
+                dgp_s[c] = dev(gp);
+            }
+            int *dgs = dev(gstart), *dge = dev(gent), *dng = dev(std::vector<int>(1, ngrp)), *dflag = dev(std::vector<int>(T, 0));
+            float *dx = dev(std::vector<float>((size_t) T * D, 0.01f)), *dsh = dev(std::vector<float>((size_t) T * D, 0.01f));
+            float *dpw = dev(pw), *dcpu = dev(std::vector<float>((size_t) T * D, 0.0f));
+            float *dwh = dev(std::vector<float>((size_t) T * 8 * F)), *dpart = dev(std::vector<float>((size_t) T * 8 * D));
+            float *dwo = dev(std::vector<float>((size_t) T * D));
+            x3::WinArgs w;
+            w.grp_start = dgs; w.grp_ent = dge; w.n_groups = dng;
+            w.plan_w = dpw; w.cpu_part = dcpu; w.cpu_stride = D; w.cpu_flag = dflag;
+            w.x = dx; w.x_stride = D; w.h = dwh; w.part = dpart; w.sh_out = dsh; w.out = dwo; w.out_stride = D;
+            w.lay = E.lay; w.T = T; w.k = k; w.n_embd = D; w.n_ff = F; w.limit = 10.0f;
+            int turn = 0;
+            auto run = [&] {
+                w.plan_ptr = dpp_s[turn % NS];
+                w.grp_ptr = dgp_s[turn % NS];
+                ++turn;
+                gg::win_experts(w, s);
+            };
+            run(); CU(cudaStreamSynchronize(s));
+            cudaEventRecord(a, s);
+            for (int i = 0; i < 60; ++i) run();
+            cudaEventRecord(b, s);
+            CU(cudaEventSynchronize(b));
+            float ms = 0; cudaEventElapsedTime(&ms, a, b);
+            const double bytes = (double) ngrp * (2.0 * F * E.rb(0) + (double) D * E.rb(2));
+            std::printf("win %-8s T=%d ngrp=%2d F=%d  %7.1f us  %6.0f GB/s\n", tn(ty), T, ngrp, F, ms * 1000.0 / 60.0, bytes / (ms / 60.0 * 1e-3) / 1e9);
+            for (int c = 0; c < NS; ++c) cudaFree(dpp_s[c]), cudaFree(dgp_s[c]);
+            cudaFree(dgs), cudaFree(dge), cudaFree(dng), cudaFree(dflag), cudaFree(dx), cudaFree(dsh);
+            cudaFree(dpw), cudaFree(dcpu), cudaFree(dwh), cudaFree(dpart), cudaFree(dwo);
+        }
+        cudaFree(big); cudaFree(E.dev);
+    }
+    cudaEventDestroy(a); cudaEventDestroy(b);
+}
+
 void bench_q(cudaStream_t s, const char* only = nullptr) {
     cudaEvent_t a, b;
     cudaEventCreate(&a);
@@ -3890,6 +4066,10 @@ int main(int argc, char** argv) {
         bench(s);
         bench_q(s);
         return 0;
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--bench-win") == 0) {
+        bench_win(s);
+        return g_fail ? 1 : 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "--bench-q") == 0) {   // [a type name's part: those pairs' token experts]
         bench_q(s, argc >= 3 ? argv[2] : nullptr);
