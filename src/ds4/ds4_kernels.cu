@@ -6577,16 +6577,25 @@ __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, cons
 
 
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+template <bool F16>
 __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, PeerAr a, int mi, unsigned seq) {
     __shared__ int ready;
     if (threadIdx.x == 0) ready = (*reinterpret_cast<volatile unsigned*>(a.error) & 1u) == 0;
     __syncthreads();
     if (!ready) return; // a previous timed-out call poisons all subsequently queued calls
     const int slot = int(seq & 1u);
-    float4* peer = reinterpret_cast<float4*>(a.peer_recv + size_t(slot) * a.stride);
-    const float4* received = reinterpret_cast<const float4*>(a.recv + size_t(slot) * a.stride);
-    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
-        peer[q] = reinterpret_cast<const float4*>(x)[q];
+    float* peer_base = a.peer_recv + size_t(slot) * a.stride;
+    const float* recv_base = a.recv + size_t(slot) * a.stride;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    if constexpr (F16) {
+        uint2* peer16 = reinterpret_cast<uint2*>(peer_base);
+        for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
+            peer16[q] = to_h4(sat4(x4[q]));
+    } else {
+        float4* peer = reinterpret_cast<float4*>(peer_base);
+        for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
+            peer[q] = x4[q];
+    }
     // Every producer's stores must reach the peer before this block publishes completion.
     __threadfence_system();
     __syncthreads();
@@ -6620,8 +6629,9 @@ __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, Pee
     __syncthreads();
     if (!ready) return;
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
-        const float4 local = reinterpret_cast<const float4*>(x)[q];
-        const float4 remote = ld_fresh(received + q);
+        const float4 local = F16 ? from_h4(to_h4(sat4(x4[q]))) : x4[q];
+        const float4 remote = F16 ? from_h4(ld_fresh_v(reinterpret_cast<const uint2*>(recv_base) + q))
+                                  : ld_fresh(reinterpret_cast<const float4*>(recv_base) + q);
         const float4 left = mi == 0 ? local : remote;
         const float4 right = mi == 0 ? remote : local;
         reinterpret_cast<float4*>(x)[q] = make_float4(__fadd_rn(left.x, right.x), __fadd_rn(left.y, right.y),
@@ -9476,13 +9486,32 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
 }
 
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+static int peer_ar_max_blocks() {
+    static const int cap = [] {
+        const char* e = std::getenv("DS4_PEER_AR_BLOCKS");
+        if (e == nullptr || e[0] == '\0') return kPeerArBlocks;
+        const int v = std::atoi(e);
+        return v > 0 ? std::min(kPeerArBlocks, v) : kPeerArBlocks;
+    }();
+    return cap;
+}
+static bool peer_ar_f16() {
+    static const bool on = [] {
+        const char* e = std::getenv("DS4_PEER_AR_F16");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
 bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s) {
     if (!x || (reinterpret_cast<uintptr_t>(x) & 15u) || n <= 0 || n % 4 || mi < 0 || mi > 1 || !a.recv || !a.peer_recv ||
         (reinterpret_cast<uintptr_t>(a.recv) & 15u) || (reinterpret_cast<uintptr_t>(a.peer_recv) & 15u) || !a.flags ||
         !a.peer_flags || !a.error || !a.timeout_ticks || a.stride < size_t(n) || a.stride % 4) return false;
-    const int blocks = std::max(1, std::min(kPeerArBlocks, cdiv(n / 4, kThreads)));
+    const int blocks = std::max(1, std::min(peer_ar_max_blocks(), cdiv(n / 4, kThreads)));
     graphs::Dyn dyn;
-    raw_launch(ar_peer_kernel, blocks, kThreads, 0, s, x, n / 4, a, mi, seq);
+    if (peer_ar_f16())
+        raw_launch(ar_peer_kernel<true>, blocks, kThreads, 0, s, x, n / 4, a, mi, seq);
+    else
+        raw_launch(ar_peer_kernel<false>, blocks, kThreads, 0, s, x, n / 4, a, mi, seq);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 // CUDA loads a kernel on a device at its first launch there (lazy loading, the default since CUDA 12.2), and with
@@ -9492,7 +9521,8 @@ bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cuda
 void peer_ar_preload() {
 #if !defined(MAYA_USE_HIP)
     cudaFuncAttributes fa{};
-    (void) cudaFuncGetAttributes(&fa, ar_peer_kernel);
+    (void) cudaFuncGetAttributes(&fa, ar_peer_kernel<false>);
+    (void) cudaFuncGetAttributes(&fa, ar_peer_kernel<true>);
     (void) cudaFuncGetAttributes(&fa, ar_sum_kernel);
     (void) cudaFuncGetAttributes(&fa, xfer_put_kernel);
     (void) cudaFuncGetAttributes(&fa, xfer_get_kernel);

@@ -13024,6 +13024,47 @@ struct Model::Impl {
             if (la.mx_file[0] != lb.mx_file[0]) return la.mx_file[0] < lb.mx_file[0];
             return la.mx_off[0] + (uint64_t) a.e * la.mx_stride[0] < lb.mx_off[0] + (uint64_t) b.e * lb.mx_stride[0];
         });
+        const bool pipe_on = [] {
+            const char* e = std::getenv("MAYA_DS4_LOAD_MX_PIPE");
+            return e == nullptr || *e == 0 || std::atoi(e) != 0;
+        }();
+        // When multiple GPU groups exist (e.g. TP2 across 4 GPUs where one card is on a slower PCIe link),
+        // interleave 16-expert (~138 MB) sequential runs across groups so slow-link GPUs start uploading at t=0.
+        if (pipe_on && devs.size() > 1) {
+            std::map<int, std::vector<Job>> by_dev;
+            for (const Job& j : jobs) {
+                const int key = j.help ? -1 : L[(size_t) j.layer].dev;
+                by_dev[key].push_back(j);
+            }
+            if (by_dev.size() > 1) {
+                constexpr size_t kRun = 16;
+                std::vector<Job> interleaved;
+                interleaved.reserve(jobs.size());
+                std::map<int, size_t> pos;
+                for (const auto& kv : by_dev) pos[kv.first] = 0;
+                for (bool more = true; more;) {
+                    more = false;
+                    for (const auto& kv : by_dev) {
+                        size_t& idx = pos[kv.first];
+                        const size_t lim = std::min(kv.second.size(), idx + kRun);
+                        while (idx < lim) {
+                            interleaved.push_back(kv.second[idx++]);
+                            more = true;
+                        }
+                    }
+                }
+                jobs.swap(interleaved);
+            }
+        }
+        const bool drop_vram_cache = load_drop_cache();
+        const char* ntv = std::getenv("MAYA_DS4_LOAD_THREADS");
+        const int nth = std::max(1, ntv != nullptr ? std::atoi(ntv) : 12);
+        int max_nm = 1;
+        size_t max_unit = maxb;
+        for (const Layer& l : L) {
+            max_nm = std::max(max_nm, l.nm);
+            for (int m = 0; m < l.nm; ++m) max_unit = std::max(max_unit, unit(member(l, m)));
+        }
         std::atomic<size_t> next{0};
         std::atomic<bool> failed{false};
         std::mutex emu;
@@ -13031,21 +13072,62 @@ struct Model::Impl {
         std::atomic<int64_t> done_bytes{0};
         const double t0 = now_ms();
         std::vector<std::thread> th;
-        for (int t = 0; t < 12; ++t)
+        for (int t = 0; t < nth; ++t)
             th.emplace_back([&] {
-                uint8_t *stage = nullptr, *stage2 = nullptr;
-                cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
-                cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable);
+                constexpr int kSlots = 2;
+                std::vector<uint8_t*> rbuf(pipe_on ? kSlots : 1, nullptr);
+                std::vector<uint8_t*> mbuf((pipe_on ? (size_t) kSlots : 1u) * (size_t) max_nm, nullptr);
+                bool alloc_ok = true;
+                for (uint8_t*& p : rbuf)
+                    if (cudaHostAlloc((void**) &p, maxb, cudaHostAllocPortable) != cudaSuccess) alloc_ok = false;
+                if (max_nm > 1) {
+                    for (uint8_t*& p : mbuf)
+                        if (cudaHostAlloc((void**) &p, max_unit, cudaHostAllocPortable) != cudaSuccess) alloc_ok = false;
+                }
+                std::vector<cudaStream_t> dev_st(devs.size(), nullptr);
+                std::vector<std::vector<cudaEvent_t>> slot_ev(devs.size(), std::vector<cudaEvent_t>(kSlots, nullptr));
+                std::vector<int> rbuf_dev(kSlots, -1);
+                std::vector<int> mbuf_dev((size_t) kSlots * (size_t) max_nm, -1);
+                if (pipe_on && alloc_ok) {
+                    for (size_t di = 0; di < devs.size(); ++di) {
+                        if (cudaSetDevice(devs[di].id) != cudaSuccess ||
+                            cudaStreamCreateWithFlags(&dev_st[di], cudaStreamNonBlocking) != cudaSuccess) {
+                            alloc_ok = false;
+                            break;
+                        }
+                        for (int sl = 0; sl < kSlots; ++sl)
+                            if (cudaEventCreateWithFlags(&slot_ev[di][sl], cudaEventDisableTiming) != cudaSuccess) {
+                                alloc_ok = false;
+                                break;
+                            }
+                        if (!alloc_ok) break;
+                    }
+                }
+                int slot_idx = 0;
                 for (;;) {
                     const size_t i = next.fetch_add(1);
                     if (i >= jobs.size() || failed.load()) break;
                     const Layer& l = L[(size_t) jobs[i].layer];
                     const int e = jobs[i].e;
                     std::string why;
-                    bool ok = stage != nullptr && stage2 != nullptr;
-                    if (!ok) why = "pinned staging (cudaHostAlloc of " + std::to_string(maxb) + " bytes): " +
-                                   cudaGetErrorString(cudaGetLastError());
+                    bool ok = alloc_ok;
+                    if (!ok) why = "pinned staging/stream setup: " + std::string(cudaGetErrorString(cudaGetLastError()));
+                    const int sl = pipe_on ? slot_idx : 0;
+                    // Wait if rbuf[sl] is still in flight on any device (nm==1 async upload).
+                    if (ok && pipe_on && rbuf_dev[(size_t) sl] >= 0) {
+                        const size_t prev_di = (size_t) rbuf_dev[(size_t) sl];
+                        const cudaError_t ce = cudaSetDevice(devs[prev_di].id) == cudaSuccess
+                            ? cudaEventSynchronize(slot_ev[prev_di][sl]) : cudaGetLastError();
+                        if (!(ok = ce == cudaSuccess)) why = std::string("waiting on copy stream: ") + cudaGetErrorString(ce);
+                        rbuf_dev[(size_t) sl] = -1;
+                    }
+                    uint8_t* stage = rbuf[(size_t) sl];
                     if (ok && !(ok = read_mx(l, e, stage))) why = "reading it from the model's file";
+                    if (ok && drop_vram_cache && !jobs[i].help) {
+                        for (int r = 0; r < 3; ++r)
+                            os::release_copied_cache(pk.fds[(size_t) l.mx_file[r]], pk.maps[(size_t) l.mx_file[r]].first,
+                                                     l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r));
+                    }
                     if (ok && jobs[i].help) {
                         const cudaError_t ce = cudaSetDevice(helper_id) == cudaSuccess
                             ? cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) : cudaGetLastError();
@@ -13053,12 +13135,39 @@ struct Model::Impl {
                     }
                     for (int m = 0; m < l.nm && ok && !jobs[i].help; ++m) {   // (a group: each member its part)
                         const Layer& x = member(l, m);
-                        cudaSetDevice(devs[(size_t) x.dev].id);
-                        if (l.nm > 1) blob_to_half(l, stage, m, stage2);
-                        const cudaError_t ce = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
-                                                          unit(x), cudaMemcpyHostToDevice);
+                        const size_t di = (size_t) x.dev;
+                        const size_t midx = (size_t) sl * (size_t) max_nm + (size_t) m;
+                        cudaError_t ce = cudaSuccess;
+                        if (pipe_on && l.nm > 1 && mbuf_dev[midx] >= 0) {
+                            const size_t prev_di = (size_t) mbuf_dev[midx];
+                            ce = cudaSetDevice(devs[prev_di].id);
+                            if (ce == cudaSuccess) ce = cudaEventSynchronize(slot_ev[prev_di][sl]);
+                            mbuf_dev[midx] = -1;
+                        }
+                        if (ce == cudaSuccess) ce = cudaSetDevice(devs[di].id);
+                        if (ce == cudaSuccess) {
+                            uint8_t* src = stage;
+                            if (l.nm > 1) {
+                                src = mbuf[midx];
+                                blob_to_half(l, stage, m, src);
+                            }
+                            if (pipe_on) {
+                                ce = cudaMemcpyAsync(sat(l, x, l.slot[(size_t) e], unit(x)), src, unit(x),
+                                                     cudaMemcpyHostToDevice, dev_st[di]);
+                                if (ce == cudaSuccess) {
+                                    ce = cudaEventRecord(slot_ev[di][sl], dev_st[di]);
+                                    if (ce == cudaSuccess) {
+                                        if (l.nm > 1) mbuf_dev[midx] = (int) di;
+                                        else rbuf_dev[(size_t) sl] = (int) di;
+                                    }
+                                }
+                            } else {
+                                ce = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), src, unit(x),
+                                                cudaMemcpyHostToDevice);
+                            }
+                        }
                         if (!(ok = ce == cudaSuccess))
-                            why = "the copy to CUDA" + std::to_string(devs[(size_t) x.dev].id) + " (slot " +
+                            why = "the copy to CUDA" + std::to_string(devs[di].id) + " (slot " +
                                   std::to_string(l.slot[(size_t) e]) + ", " + std::to_string(unit(x)) + " bytes): " +
                                   cudaGetErrorString(ce);
                     }
@@ -13068,19 +13177,41 @@ struct Model::Impl {
                         failed.store(true);
                         break;
                     }
+                    if (pipe_on) slot_idx = (slot_idx + 1) % kSlots;
                     const int64_t db = done_bytes.fetch_add((int64_t) l.blob) + (int64_t) l.blob;
                     if (o.verbose && (i % 1024) == 0)
                         std::fprintf(stderr, "ds4: experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(), db / 1e9,
                                      db / 1e6 / std::max(1.0, now_ms() - t0));
                 }
-                if (stage) cudaFreeHost(stage);
-                if (stage2) cudaFreeHost(stage2);
+                if (pipe_on) {
+                    for (size_t di = 0; di < devs.size(); ++di) {
+                        if (dev_st[di] != nullptr) {
+                            cudaSetDevice(devs[di].id);
+                            const cudaError_t ce = cudaStreamSynchronize(dev_st[di]);
+                            if (ce != cudaSuccess && !failed.load()) {
+                                std::lock_guard<std::mutex> lk(emu);
+                                ferr = "syncing expert upload stream on CUDA" + std::to_string(devs[di].id) + ": " +
+                                       cudaGetErrorString(ce);
+                                failed.store(true);
+                            }
+                            for (int sl = 0; sl < kSlots; ++sl)
+                                if (slot_ev[di][sl] != nullptr) cudaEventDestroy(slot_ev[di][sl]);
+                            cudaStreamDestroy(dev_st[di]);
+                        }
+                    }
+                }
+                for (uint8_t* p : rbuf) if (p) cudaFreeHost(p);
+                for (uint8_t* p : mbuf) if (p) cudaFreeHost(p);
             });
         for (auto& t : th) t.join();
         if (failed.load()) {
             err = ferr;
             return false;
         }
+        std::fprintf(stderr, "ds4: %zu VRAM experts loaded (%.1f GB) in %.1f s (%.2f GB/s%s)\n",
+                     jobs.size(), done_bytes.load() / 1e9, (now_ms() - t0) / 1000.0,
+                     done_bytes.load() / 1e6 / std::max(1.0, now_ms() - t0),
+                     pipe_on ? ", pipelined" : "");
         if (helper_n > 0) {   // (the helper's pool filled: what it takes of the host RAM is ram_avail's to see now)
             helper_pending = 0;
             const uint64_t av = ram_avail();
