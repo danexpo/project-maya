@@ -1122,11 +1122,16 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     if (r >= a.n_embd) return;
     float p[8];
     const int pm = s_pm;
-    for (int i = 0; i < a.k; ++i) {
-        const int e = t * 8 + i;
-        p[i] = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r]
-               : (pm >> i) & 1  ? a.cpu_picks[(size_t) e * a.cpu_pick_stride + r]
-                                : 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i < a.k) {
+            const int e = t * 8 + i;
+            p[i] = a.plan_ptr[e] != 0ull ? a.part[(size_t) e * a.n_embd + r]
+                   : (pm >> i) & 1  ? a.cpu_picks[(size_t) e * a.cpu_pick_stride + r]
+                                    : 0.0f;
+        } else {
+            p[i] = 0.0f;
+        }
     }
     a.out[(size_t) t * a.out_stride + r] =
         combine(a.plan_w + t * 8, p, a.k,
@@ -2270,10 +2275,16 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine) {
         ia.hd = sc->hd;
     }
     (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    static const bool fuse_q8 = [] {
+        const char* e = std::getenv("DS4_IQ_FUSE_Q8");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    bool fused_h = false;
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
+    else if (fuse_q8 && !mx_d && iq::gate_up_q8(ia, groups, a.T, sc->hq, sc->hd, s)) fused_h = true;
     else iq::gate_up(ia, groups, a.T, s);
     // (rows of picks not on the device: unused)
-    (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+    if (!fused_h) (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
     else iq::down(ia, groups, a.T, s);
     if (skip_combine) {

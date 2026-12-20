@@ -1147,6 +1147,78 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 // PAIR (RW 4): 8 lanes a row, each lane's sub-blocks in two sums - kb = lane, lane + 16, .. and lane + 8, lane + 24, ..,
 // the sums RW 2's lanes lane and lane + 8 make - added, then lanes_sum<4>: RW 2's tree (its xor-8 step that add), the
 // same bits as RW 2 with half the lanes a row (DS4 2304-wide down: 72 sub-blocks were 5 for lanes 0-7 and 4 for 8-15)
+// Fused gate_up + clamped SwiGLU + direct q8_1 quantization (32 contiguous rows per CTA, SMEM codebook amortized 4x).
+template <int T, int NE>
+__global__ void __launch_bounds__(kThreads) gate_up_q8_kernel(const Args a, int groups,
+                                                              int8_t* __restrict__ out_hq,
+                                                              float* __restrict__ out_hd) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) uint32_t tab[kTabW<T, false>];
+    __shared__ int es[NE], xr[NE];
+    __shared__ float sh_h[NE][32];
+    const int grp = (int) blockIdx.y, bx = (int) blockIdx.x;
+    const uint8_t* blob;
+    int m0, m1;
+    if (!group(a, grp, blob, m0, m1)) return;
+    load_tab_k<T, false>(tab);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t rb = row_bytes_t<T>(a.n_embd);
+    const int nsb = a.n_embd / 32;
+    for (int mm = m0; mm < m1; mm += NE) {
+        const int ne = min(NE, m1 - mm);
+        __syncthreads();
+        if ((int) threadIdx.x < ne) {
+            const int e = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
+            es[threadIdx.x] = e;
+            xr[threadIdx.x] = a.grp_ptr != nullptr ? e >> 3 : 0;
+        }
+        __syncthreads();
+        for (int p = 0; p < 4; ++p) {
+            const int local_r = p * 8 + warp;
+            const int row = bx * 32 + local_r;
+            if (row >= a.n_ff) continue;
+            const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
+            const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
+            float ag[NE], au[NE];
+#pragma unroll
+            for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
+            Ahead<T, false, false> pg, pu;
+            for (int kb = lane; kb < nsb; kb += 32) {
+                Sub sg, su;
+                pg.get(g, kb, tab, sg);
+                pu.get(u, kb, tab, su);
+#pragma unroll
+                for (int i = 0; i < NE; ++i)
+                    if (i < ne) {
+                        const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) kb * 32);
+                        const int4 xa = xp[0], xb = xp[1];
+                        const float dx = a.xd[(size_t) xr[i] * nsb + kb];
+                        ag[i] = fma_no_contract(dx, sub_dot<T, kMinG>(sg, xa, xb), ag[i]);
+                        au[i] = fma_no_contract(dx, sub_dot<T, kMinU>(su, xa, xb), au[i]);
+                    }
+            }
+#pragma unroll
+            for (int i = 0; i < NE; ++i)
+                if (i < ne) {
+                    const float gv = lanes_sum<1>(ag[i]), uv = lanes_sum<1>(au[i]);
+                    if (lane == 0) sh_h[i][local_r] = act_out<0>(gv, uv, a.limit, a.pexp);
+                }
+        }
+        __syncthreads();
+        if (warp < ne) {
+            const float v = sh_h[warp][lane];
+            float am = fabsf(v);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            const float sc = am / 127.0f;
+            const int e = es[warp];
+            out_hq[(size_t) e * a.n_ff + (size_t) bx * 32 + lane] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            if (lane == 0) out_hd[(size_t) e * (a.n_ff / 32) + bx] = sc;
+        }
+    }
+}
+
 template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW, bool PS = false, bool PAIR = false>
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
 #if DS4_IQ_STRICT_FP
@@ -3115,6 +3187,28 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
     DS4_IQ_SWITCH_EXP(a.tg, GU_)
 #undef GU_
     return true;
+}
+
+bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cudaStream_t s) {
+    if (a.act != 0 || a.tg != a.tu || a.n_ff % 32 != 0 || ne_max < 1 || ne_max > 4 || hq == nullptr || hd == nullptr)
+        return false;
+    const dim3 grid((unsigned) (a.n_ff / 32), (unsigned) groups);
+#define GUQ8_NE(T)                                                                                                      \
+    do {                                                                                                                \
+        if (ne_max <= 1) pdl_launch(gate_up_q8_kernel<T, 1>, grid, kThreads, 0, s, a, groups, hq, hd);                  \
+        else if (ne_max == 2) pdl_launch(gate_up_q8_kernel<T, 2>, grid, kThreads, 0, s, a, groups, hq, hd);             \
+        else if (ne_max == 3) pdl_launch(gate_up_q8_kernel<T, 3>, grid, kThreads, 0, s, a, groups, hq, hd);             \
+        else pdl_launch(gate_up_q8_kernel<T, 4>, grid, kThreads, 0, s, a, groups, hq, hd);                              \
+        return true;                                                                                                    \
+    } while (0)
+    switch (a.tg) {
+        case kIQ2_XXS: GUQ8_NE(kIQ2_XXS);
+        case kIQ2_XS:  GUQ8_NE(kIQ2_XS);
+        case kIQ2_S:   GUQ8_NE(kIQ2_S);
+        case kIQ1_S:   GUQ8_NE(kIQ1_S);
+        default: return false;
+    }
+#undef GUQ8_NE
 }
 
 bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {

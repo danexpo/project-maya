@@ -601,8 +601,8 @@ __device__ __forceinline__ void hc_split_row(const float* mx, const float* __res
         if (on) comb[lane] = c;
         return;
     }
+    __shared__ float c[8][8];
     if (lane != 0) return;
-    float c[8][8];
     for (int j = 0; j < hc; ++j) {
         float m = -FLT_MAX;
         for (int k = 0; k < hc; ++k) {
@@ -897,19 +897,25 @@ __global__ void __launch_bounds__(1024) hc_pre_norm_kernel(const float* __restri
     if (x16 != nullptr) x16 += (size_t) t * dim;
     float r[8];
     float ss = 0.0f;
-    int n = 0;
-    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        const int e = n * 1024 + (int) threadIdx.x;
         float a = 0.0f;
-        for (int s = 0; s < hc; ++s) a += mix[s] * h[(size_t) s * dim + e];
+        if (e < dim) {
+            for (int s = 0; s < hc; ++s) a += mix[s] * h[(size_t) s * dim + e];
+            ss += a * a;
+        }
         r[n] = a;
-        ss += a * a;
     }
     const float inv = rsqrtf(block_sum(ss) / (float) dim + eps);
-    n = 0;
-    for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
-        const float val = w != nullptr ? r[n] * inv * w[e] : r[n];
-        x[e] = val;
-        if (x16 != nullptr) x16[e] = __half_as_ushort(__float2half_rn(val));
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        const int e = n * 1024 + (int) threadIdx.x;
+        if (e < dim) {
+            const float val = w != nullptr ? r[n] * inv * w[e] : r[n];
+            x[e] = val;
+            if (x16 != nullptr) x16[e] = __half_as_ushort(__float2half_rn(val));
+        }
     }
 }
 
@@ -940,27 +946,45 @@ __global__ void __launch_bounds__(1024) hc_post_ablate_kernel(const float* __res
     __syncthreads();
     const float* yt = y + (size_t) t * dim;
     const float* pt = on != 0 ? part + (size_t) t * stride : nullptr;
-    float yv[8];
+    // Pass 1: dot product (no local array; re-reading yt in pass 2 hits L1 cache with 0B lmem spill).
     float dot = 0.0f;
-    int n = 0;
-    for (int e = threadIdx.x; e < dim; e += 1024, ++n) {
+    for (int e = (int) threadIdx.x; e < dim; e += 1024) {
         float v = yt[e];
         if (pt != nullptr) v = __fadd_rn(v, pt[e]);
-        yv[n] = v;
         dot += r[e] * v;
     }
     const float a = scale * block_sum(dot);
     const float* rt = res + (size_t) t * hc * dim;
     float* ot = out + (size_t) t * hc * dim;
-    n = 0;
-    for (int e = threadIdx.x; e < dim; e += 1024, ++n) {
-        const float ye = yv[n] - a * r[e];
-        float rv[8];
-        for (int j = 0; j < hc; ++j) rv[j] = rt[(size_t) j * dim + e];
-        for (int k = 0; k < hc; ++k) {
-            float acc = sp[k] * ye;
-            for (int j = 0; j < hc; ++j) acc += sc[j * hc + k] * rv[j];
-            ot[(size_t) k * dim + e] = acc;
+    if (hc == 4) {
+        for (int e = (int) threadIdx.x; e < dim; e += 1024) {
+            float v = yt[e];
+            if (pt != nullptr) v = __fadd_rn(v, pt[e]);
+            const float ye = v - a * r[e];
+            const float r0 = rt[e];
+            const float r1 = rt[(size_t) dim + e];
+            const float r2 = rt[(size_t) 2 * dim + e];
+            const float r3 = rt[(size_t) 3 * dim + e];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float acc = sp[k] * ye;
+                acc += sc[0 * 4 + k] * r0;
+                acc += sc[1 * 4 + k] * r1;
+                acc += sc[2 * 4 + k] * r2;
+                acc += sc[3 * 4 + k] * r3;
+                ot[(size_t) k * dim + e] = acc;
+            }
+        }
+    } else {
+        for (int e = (int) threadIdx.x; e < dim; e += 1024) {
+            float v = yt[e];
+            if (pt != nullptr) v = __fadd_rn(v, pt[e]);
+            const float ye = v - a * r[e];
+            for (int k = 0; k < hc; ++k) {
+                float acc = sp[k] * ye;
+                for (int j = 0; j < hc; ++j) acc += sc[j * hc + k] * rt[(size_t) j * dim + e];
+                ot[(size_t) k * dim + e] = acc;
+            }
         }
     }
 }
@@ -995,25 +1019,32 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
         float* qd = a.qd != nullptr ? a.qd + t * (size_t) (dim / 32) : nullptr;
         float r[8];
         float ss = 0.0f;
-        int n = 0;
-        for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            const int e = n * 1024 + (int) threadIdx.x;
             float v = 0.0f;
-            for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
+            if (e < dim) {
+                for (int s = 0; s < hc; ++s) v += mix[s] * h[(size_t) s * dim + e];
+                ss += v * v;
+            }
             r[n] = v;
-            ss += v * v;
         }
         const float inv = rsqrtf(block_sum(ss) / (float) dim + a.eps);
-        n = 0;
-        for (int e = threadIdx.x; e < dim; e += blockDim.x, ++n) {
-            const float v = a.w != nullptr ? r[n] * inv * a.w[e] : r[n];
-            x[e] = v;
-            if (q == nullptr) continue;
-            float am = fabsf(v);   // (q8_quant_block's ops on the value stored, from the warp's own registers)
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-            const float sc = am / 127.0f;
-            q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
-            if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
+        for (int n = 0; n < 8; ++n) {
+            const int e = n * 1024 + (int) threadIdx.x;
+            if (e < dim) {
+                const float v = a.w != nullptr ? r[n] * inv * a.w[e] : r[n];
+                x[e] = v;
+                if (q != nullptr) {
+                    float am = fabsf(v);   // (q8_quant_block's ops on the value stored, from the warp's own registers)
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                    const float sc = am / 127.0f;
+                    q[e] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+                    if ((threadIdx.x & 31) == 0) qd[e / 32] = sc;
+                }
+            }
         }
         return;
     }
