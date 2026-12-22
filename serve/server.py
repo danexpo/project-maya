@@ -1559,7 +1559,19 @@ class StrataEngine:
             if line.startswith("NOTE reuse-check "):
                 self._reuse_note(line)
             elif line.startswith("NOTE read-stats "):
-                self._parse_read_stats(line)
+                routed = False
+                for tok in line.split()[2:]:
+                    if tok.startswith("rid="):
+                        val = tok[4:]
+                        if val.isdigit():
+                            with self._routes_lock:
+                                q = self._routes.get(int(val))
+                            if q is not None:
+                                q.put(line)
+                                routed = True
+                        break
+                if not routed:
+                    self._parse_read_stats(line)
             return True
         return False
 
@@ -1763,10 +1775,23 @@ class StrataEngine:
         if dp:
             self.last.update(dp)
             self.dp = None
-        rs = getattr(self, "_last_read_stats", None)
+        rs = self.read_stats
         if rs is not None:
             self.last["read_stats"] = rs
-            self._last_read_stats = None
+            self.read_stats = None
+
+    @property
+    def read_stats(self) -> dict | None:
+        if self.multi:
+            return getattr(self._tls, "read_stats", None)
+        return getattr(self, "_read_stats", None)
+
+    @read_stats.setter
+    def read_stats(self, v):
+        if self.multi:
+            self._tls.read_stats = v
+        else:
+            self._read_stats = v
 
     def _parse_read_stats(self, line: str) -> None:
         """Parse NOTE read-stats key=value telemetry emitted before DONE."""
@@ -1800,7 +1825,7 @@ class StrataEngine:
                 "best_match": int(kv.get("best_match", "0")),
                 "graphs": graphs,
             }
-            self._last_read_stats = rs
+            self.read_stats = rs
             self.latest_graphs = graphs
         except Exception:
             pass
@@ -2187,6 +2212,9 @@ class StrataEngine:
                     if line.startswith("DP "):
                         self._parse_dp(line)
                         continue
+                    if line.startswith("NOTE read-stats "):
+                        self._parse_read_stats(line)
+                        continue
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         if said:
@@ -2352,6 +2380,8 @@ class StrataEngine:
                     yield None
                 elif line.startswith("DP "):
                     self._parse_dp("DP " + line.split(None, 2)[2])
+                elif line.startswith("NOTE read-stats "):
+                    self._parse_read_stats(line)
                 elif line.startswith("DONE "):
                     self._parse_done("DONE " + line.split(None, 2)[2])
                     done = True

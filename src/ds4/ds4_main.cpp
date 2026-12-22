@@ -1974,10 +1974,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const char* rc_from = "none";
         const char* rc_miss = "none";
         size_t rc_first_diff = 0, rc_best_match = 0;
+        maya::ds4::Model::ReadDiag rd0;
     };
-    static const bool branch_mark_on = [] {
+    static const int branch_mark_mode = [] {
         const char* v = ds4_env("DS4_BRANCH_MARK");
-        return v != nullptr && std::atoi(v) != 0;
+        return v != nullptr ? std::max(0, std::atoi(v)) : 0;
     }();
     static const int64_t branch_mark_min = [] {
         const char* v = ds4_env("DS4_BRANCH_MIN");
@@ -1985,33 +1986,44 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     }();
     static const int64_t salvage_every = [] {
         const char* v = ds4_env("DS4_SALVAGE_EVERY");
-        return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : 32768;
+        return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : 0;
     }();
-    const auto emit_read_stats = [&](long long rid, size_t prompt_len, double read_ms, const Prompt& P) {
+    const auto emit_read_stats = [&](long long rid, double read_ms, const Prompt& P) {
         const auto rd = m.read_diag();
         const auto gd = m.graph_diag();
         const auto& se = m.stats();
-        const char* path = rd.win_runs > 0 && rd.chunk_runs > 0 ? "mixed"
-                         : rd.chunk_runs > 0 ? "chunks"
-                         : rd.win_runs > 0 ? "windows" : "none";
+        const int d_runs = std::max(0, rd.runs - P.rd0.runs);
+        const int d_win = std::max(0, rd.win_runs - P.rd0.win_runs);
+        const int d_chk = std::max(0, rd.chunk_runs - P.rd0.chunk_runs);
+        const char* path = d_win > 0 && d_chk > 0 ? "mixed"
+                         : d_chk > 0 ? "chunks"
+                         : d_win > 0 ? "windows" : "none";
         std::string devs_s;
         for (size_t i = 0; i < rd.devs.size(); ++i) {
             const auto& dv = rd.devs[i];
+            const int64_t c0 = i < P.rd0.devs.size() ? P.rd0.devs[i].copied : 0;
+            const int64_t s0 = i < P.rd0.devs.size() ? P.rd0.devs[i].skipped : 0;
+            const double m0 = i < P.rd0.devs.size() ? P.rd0.devs[i].stream_mb : 0.0;
             if (i > 0) devs_s += ',';
             char b[96];
-            std::snprintf(b, sizeof b, "%d:%lld:%lld:%.1f", dv.dev_id, (long long) dv.copied, (long long) dv.skipped,
-                          dv.stream_mb);
+            std::snprintf(b, sizeof b, "%d:%lld:%lld:%.1f", dv.dev_id,
+                          (long long) std::max<int64_t>(0, dv.copied - c0),
+                          (long long) std::max<int64_t>(0, dv.skipped - s0),
+                          std::max(0.0, dv.stream_mb - m0));
             devs_s += b;
         }
         if (devs_s.empty()) devs_s = "none";
-        const size_t read_toks = prompt_len > P.from ? prompt_len - P.from : 0;
+        const size_t read_toks = P.done > P.from ? P.done - P.from : 0;
         std::printf("NOTE read-stats rid=%lld path=%s runs=%d tokens=%zu pic_ms=%.1f read_ms=%.1f dev=%s "
                     "lent_back=%lld lent_back_ms=%.1f rows=%lld,%lld,%lld,%lld,%lld "
                     "reuse=%s miss=%s first_diff=%zu best_match=%zu graphs=%d:%d:%u:%d:%d\n",
-                    rid, path, rd.runs, read_toks, P.pic_ms, read_ms, devs_s.c_str(),
+                    rid, path, d_runs, read_toks, P.pic_ms, read_ms, devs_s.c_str(),
                     (long long) (se.lent_back - P.s0.lent_back), se.lent_back_ms - P.s0.lent_back_ms,
-                    (long long) rd.row_hist[0], (long long) rd.row_hist[1], (long long) rd.row_hist[2],
-                    (long long) rd.row_hist[3], (long long) rd.row_hist[4],
+                    (long long) std::max<int64_t>(0, rd.row_hist[0] - P.rd0.row_hist[0]),
+                    (long long) std::max<int64_t>(0, rd.row_hist[1] - P.rd0.row_hist[1]),
+                    (long long) std::max<int64_t>(0, rd.row_hist[2] - P.rd0.row_hist[2]),
+                    (long long) std::max<int64_t>(0, rd.row_hist[3] - P.rd0.row_hist[3]),
+                    (long long) std::max<int64_t>(0, rd.row_hist[4] - P.rd0.row_hist[4]),
                     P.rc_from, P.rc_miss, P.rc_first_diff, P.rc_best_match,
                     gd.on ? 1 : 0, gd.armed ? 1 : 0, gd.launched, gd.recaps, gd.capfails);
     };
@@ -2032,7 +2044,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         P.rc_miss = "none";
         P.rc_first_diff = 0;
         P.rc_best_match = 0;
-        m.reset_read_diag();
+        P.rd0 = m.read_diag();
         std::vector<Pic>& pics = P.pics;
         {
             std::string e;
@@ -2340,7 +2352,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         }
         int64_t branch_mark_pos = -1;
-        if (branch_mark_on && !r.cold && m.marks_cap() > 0 && rc.branch_lcp >= from + (size_t) branch_mark_min) {
+        if (branch_mark_mode > 0 && !r.cold && m.marks_cap() > 0 && rc.branch_lcp >= from + (size_t) branch_mark_min) {
             const int64_t bp = (int64_t) ((rc.branch_lcp / 512) * 512);
             bool pic_before = false;
             for (const Pic& q : pics)
@@ -2356,7 +2368,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             cuts = maya::ds4::mark_plan(asked, r.shared, (int64_t) from, (int64_t) r.ids.size(), m.marks_cap(), 16, spans);
             for (maya::ds4::MarkAt& c : cuts) {
                 if (c.pos == (int64_t) r.tail && c.pos > (int64_t) from) P.tail_at = c.pos;   // (the plan kept it there)
-                if (branch_mark_pos > 0 && c.pos == branch_mark_pos) c.shared = true;
+                if (branch_mark_mode >= 2 && branch_mark_pos > 0 && c.pos == branch_mark_pos) c.shared = true;
             }
             static bool said = false;
             if (!said)
@@ -2436,7 +2448,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             //  apart for new conversations - prefix_keep keeps the state the model holds then)
             const bool start_kept = prefix_max > 0 && P.next_cut < P.cuts.size() &&
                                     P.cuts[P.next_cut].shared && (size_t) P.cuts[P.next_cut].pos >= prefix_min &&
-                                    (branch_mark_on || (P.from == 0 && P.next_cut == 0));
+                                    (branch_mark_mode >= 2 || (P.from == 0 && P.next_cut == 0));
             if (P.next_cut < P.cuts.size() && !start_kept && rest <= (size_t) m.feed_unit() &&
                 rest <= piece - (P.done - start)) {
                 const size_t span = last_window ? (rest > 1 ? rest - 1 : 0) : rest;
@@ -2518,7 +2530,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 //  apart for new conversations, #607)
                 bool pic = false;
                 for (const Pic& q : P.pics) pic = pic || (size_t) q.start < P.done;
-                if (sh && !pic && (branch_mark_on || (P.from == 0 && P.next_cut == 0))) prefix_keep();
+                if (sh && !pic && (branch_mark_mode >= 2 || (P.from == 0 && P.next_cut == 0))) prefix_keep();
                 ++P.next_cut;
             }
             if (ok && (P.done >= P.next_pp || P.done == total)) {
@@ -2552,7 +2564,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::fprintf(stderr, "maya ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
                              total, now_ms() - t0, back ? "; the conversation before it is kept" : "");
             end_note();
-            emit_read_stats(r.rid, total, now_ms() - t0, P);
+            emit_read_stats(r.rid, now_ms() - t0, P);
             std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), total, now_ms() - t0,
                         back ? std::min<size_t>(from, (size_t) keep) : (size_t) 0);
             std::fflush(stdout);
@@ -2749,7 +2761,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                          tr_got, tr_parsed, t0, t1, tr_first, t2);
         const maya::ds4::Stats& se = m.stats();   // (hits / lookups: the decode's routed experts in VRAM / all)
         end_note();
-        emit_read_stats(r.rid, r.ids.size(), t1 - t0, P);
+        emit_read_stats(r.rid, t1 - t0, P);
         // (#590: the drafts by source, for the server's /metrics - DONE keeps their sum, DP splits them.  DSpark's
         //  kept/offered are the sums less the prompt lookup's, whose verified drafts are part of the same rounds;
         //  pos= is per draft position, kept/reached, over this request's verify windows)
@@ -2990,7 +3002,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const double t2 = now_ms();
             const maya::ds4::Stats& se = m.stats();   // (the engine's over the request's decode, the others' too)
             end_note();
-            emit_read_stats(a.r.rid, a.r.ids.size(), a.t1 - a.P.t0, a.P);
+            emit_read_stats(a.r.rid, a.t1 - a.P.t0, a.P);
             // (#590: as the single path's DP, without pos= - with several decoding, the per-position counters are the
             //  engine's over every conversation, so only this request's own splits are exact and printed)
             std::printf("DP %lld kept=%lld offered=%lld ds_kept=%lld ds_offered=%lld lk_kept=%lld lk_offered=%lld "

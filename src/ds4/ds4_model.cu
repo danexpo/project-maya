@@ -8365,6 +8365,8 @@ struct Model::Impl {
                     if (ok) tp_ok[(size_t) m] = 1;
             }
         }
+        read_diag_devs.assign(devs.size(), {});
+        for (size_t i = 0; i < devs.size(); ++i) read_diag_devs[i].dev_id = devs[i].id;
         if (tp_miss_balance_env())
             for (Dev& dv : devs) (void) link_h2d(dv);   // populate link_bw for all devices before sizing rings
         for (size_t di = 0; di < devs.size(); ++di) {
@@ -9880,11 +9882,15 @@ struct Model::Impl {
             if (l0.lay.fmt == fq::kFmtFITQ && sb != nullptr && c.stage_stride == c.ring_stride) {
                 const size_t u_b = unit(member(l0, mi));
                 for (int i = 0; i < bt.n;) {
-                    if (!picked(i)) { ++S.skipped; ++i; continue; }
+                    if (!picked(i)) {
+                        if (mi == my_mi) ++S.skipped;
+                        ++i;
+                        continue;
+                    }
                     int j = i + 1;
                     while (j < bt.n && picked(j)) ++j;
                     const int cnt = j - i;
-                    if (skip_unpicked) S.copied += cnt;
+                    S.copied += cnt;
                     uint8_t* dst = c.ring + ((size_t) half * (c.ring_n / P) + (size_t) i) * c.ring_stride;
                     const uint8_t* src = sb + (size_t) i * c.stage_stride;
                     if (cudaMemcpyAsync(dst, src, (size_t) cnt * c.ring_stride, cudaMemcpyHostToDevice, c.cs) !=
@@ -9901,7 +9907,7 @@ struct Model::Impl {
                         if (mi == my_mi) ++S.skipped;
                         continue;
                     }
-                    if (skip_unpicked) ++S.copied;
+                    ++S.copied;
                     uint8_t* dst = c.ring + ((size_t) half * (c.ring_n / P) + i) * c.ring_stride;
                     if (!copy_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb != nullptr ? sb + (size_t) i * c.stage_stride
                                                                                                  : nullptr,
@@ -27906,7 +27912,13 @@ struct Model::Impl {
                     }
                     // Cache l.i_wq_b in FP16 in c.w16 once across all indexer slabs instead of reconstructing every slab!
                     uint16_t* iwqb_16 = nullptr;
-                    if (!prompt_f16(d) && it1 - it0 > air && c.w16 != nullptr && can_cache_mat_f16(l.i_wq_b) &&
+                    const bool skip_iwqb_cache =
+#if defined(MAYA_USE_HIP)
+                        prompt_f16(d);
+#else
+                        false;
+#endif
+                    if (!skip_iwqb_cache && it1 - it0 > air && c.w16 != nullptr && can_cache_mat_f16(l.i_wq_b) &&
                         (size_t) l.i_wq_b.k * (size_t) l.i_wq_b.n <= c.w16_elems &&
                         reconstruct_cache_mat_f16(l.i_wq_b, 0, l.i_wq_b.n, c.w16, s)) {
                         iwqb_16 = c.w16;
@@ -29446,6 +29458,7 @@ struct Model::Impl {
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;   // (none: the flow streams)
+        const size_t flow_dma_start = c.n_dma;
         const size_t hb = chunk_hand_bytes();
         // the Engram rows: (layer, chunk) after (layer, chunk) in the run's order, each read on a helper thread while
         // the one before runs (slot u % 2, once unit u - 2's copy of it is done)
@@ -29550,7 +29563,9 @@ struct Model::Impl {
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
         if ((size_t) di < read_diag_devs.size()) {
             read_diag_devs[(size_t) di].dev_id = d.id;
-            read_diag_devs[(size_t) di].copied += (int64_t) S.copied;
+            const int64_t dev_copied = c.flow ? (int64_t) (c.n_dma >= flow_dma_start ? c.n_dma - flow_dma_start : 0)
+                                              : (int64_t) S.copied;
+            read_diag_devs[(size_t) di].copied += dev_copied;
             read_diag_devs[(size_t) di].skipped += (int64_t) S.skipped;
             read_diag_devs[(size_t) di].stream_mb += (c.stream_bytes - stream_start) / 1e6;
         }
@@ -29579,6 +29594,7 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;
         const double stream_start = c.stream_bytes;
+        const size_t flow_dma_start = c.n_dma;
         const int B = std::max(1, c.ring_n / c.ring_parts);
         // (DS4_RUN_TRACE: this device's timeline of the run - each chunk's first layer and its end on the compute stream,
         //  the streamed experts' copies done on the copy stream - from events at the run's start, printed at its end)
@@ -30436,7 +30452,9 @@ struct Model::Impl {
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
         if ((size_t) di < read_diag_devs.size()) {
             read_diag_devs[(size_t) di].dev_id = d.id;
-            read_diag_devs[(size_t) di].copied += (int64_t) S.copied;
+            const int64_t dev_copied = c.flow ? (int64_t) (c.n_dma >= flow_dma_start ? c.n_dma - flow_dma_start : 0)
+                                              : (int64_t) S.copied;
+            read_diag_devs[(size_t) di].copied += dev_copied;
             read_diag_devs[(size_t) di].skipped += (int64_t) S.skipped;
             read_diag_devs[(size_t) di].stream_mb += (c.stream_bytes - stream_start) / 1e6;
         }
