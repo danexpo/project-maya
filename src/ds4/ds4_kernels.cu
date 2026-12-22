@@ -8263,10 +8263,15 @@ void compact_kv_rows(uint8_t* base, size_t rb, int64_t g0, const TreePath& gmap,
 }
 
 namespace {
+static const char* ds4_k_env(const char* name) {
+    static const std::string pfx("MAYA_");
+    if (const char* v = std::getenv((pfx + name).c_str())) return v;
+    return std::getenv(name);
+}
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 bool index_dp4a_want() {
     static const bool enabled = [] {
-        const char* v = std::getenv("DS4_INDEX_DP4A");
+        const char* v = ds4_k_env("DS4_INDEX_DP4A");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }();
     if (!enabled) return false;
@@ -8440,7 +8445,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #if defined(MAYA_USE_HIP)
     if (tc && kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32) {
         static const bool sdot4_env = [] {
-            const char* e = std::getenv("DS4_INDEX_SDOT4");
+            const char* e = ds4_k_env("DS4_INDEX_SDOT4");
             return e != nullptr && std::atoi(e) != 0;
         }();
         if (sdot4_env) {
@@ -9007,7 +9012,7 @@ bool sparse_attn_wmma_ready(int heads, int d) {
 #if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
 static int attn_dot2_mode() {
     static const int mode = [] {
-        const char* e = std::getenv("DS4_HIP_ATTN_DOT2");
+        const char* e = ds4_k_env("DS4_HIP_ATTN_DOT2");
         return e != nullptr ? std::atoi(e) : 0;
     }();
     return mode;
@@ -9688,7 +9693,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
 static int peer_ar_max_blocks() {
     static const int cap = [] {
-        const char* e = std::getenv("DS4_PEER_AR_BLOCKS");
+        const char* e = ds4_k_env("DS4_PEER_AR_BLOCKS");
         if (e == nullptr || e[0] == '\0') return kPeerArBlocks;
         const int v = std::atoi(e);
         return v > 0 ? std::min(kPeerArBlocks, v) : kPeerArBlocks;
@@ -9697,7 +9702,7 @@ static int peer_ar_max_blocks() {
 }
 static bool peer_ar_f16() {
     static const bool on = [] {
-        const char* e = std::getenv("DS4_PEER_AR_F16");
+        const char* e = ds4_k_env("DS4_PEER_AR_F16");
         return e != nullptr && std::atoi(e) != 0;
     }();
     return on;

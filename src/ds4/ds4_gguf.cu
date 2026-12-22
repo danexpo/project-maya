@@ -1981,7 +1981,8 @@ void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cuda
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     if (f == 2 && (max_c == 3 || max_c == 5 || max_c == 6)) {
         static const bool exact_nc = [] {
-            const char* v = std::getenv("DS4_Q8MV_EXACT_NC");
+            const char* v = std::getenv("MAYA_DS4_Q8MV_EXACT_NC");
+            if (!v) v = std::getenv("DS4_Q8MV_EXACT_NC");
             return v != nullptr && std::strcmp(v, "1") == 0;
         }();
         if (exact_nc && !q8_tc_dev()) {
@@ -2297,7 +2298,8 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine) {
     }
     (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
     static const bool fuse_q8 = [] {
-        const char* e = std::getenv("DS4_IQ_FUSE_Q8");
+        const char* e = std::getenv("MAYA_DS4_IQ_FUSE_Q8");
+        if (!e) e = std::getenv("DS4_IQ_FUSE_Q8");
         return e != nullptr && std::atoi(e) != 0;
     }();
     static std::atomic<bool> fuse_q8_logged{false};

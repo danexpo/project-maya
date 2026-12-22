@@ -686,15 +686,19 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         const float eff_conf = conf_min >= 0.0f ? conf_min : 0.5f;
         if (!dc_win && cum_min < 0) cum_min = dspark_cum_default();
         const int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
-        // On sampled requests (DS4_DSPARK_SAMPLE=1), passing min_n > 0 forces argmax drafting so prompt lookup can
+        // On sampled requests with DS4_DSPARK_SAMPLE=1, passing min_n > 0 forces argmax drafting so prompt lookup can
         // compare against drafts[0]. Only pay that cost when the lookup proposal is long enough to beat DSpark
-        // (MAYA_DS4_LK_SAMPLE_MIN, default 6; 0 restores legacy k > 0). Because k depends only on committed tokens,
-        // sampled verification stays exact.
+        // (MAYA_DS4_LK_SAMPLE_MIN / DS4_LK_SAMPLE_MIN, default 6; 0 restores legacy k > 0). Because k depends only on
+        // committed tokens, sampled verification stays exact.
         static const int lk_sample_min = [] {
-            const char* e = ds4_env("MAYA_DS4_LK_SAMPLE_MIN");
+            const char* e = ds4_env("DS4_LK_SAMPLE_MIN");
             return e != nullptr ? std::max(0, std::atoi(e)) : 6;
         }();
-        const bool want_lk_min = k > 0 && (temperature <= 0.0f || lk_sample_min == 0 || k >= lk_sample_min);
+        static const bool dspark_sample_on = [] {
+            const char* e = ds4_env("DS4_DSPARK_SAMPLE");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        const bool want_lk_min = k > 0 && (!dspark_sample_on || temperature <= 0.0f || lk_sample_min == 0 || k >= lk_sample_min);
         const double td = now_ms();
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, eff_conf,
                      dc_win ? 0.0f : cum_min, want_lk_min ? 1 : 0))
@@ -1567,8 +1571,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     const uint64_t prefix_budget = (uint64_t) (std::max(0.0, env_num("MAYA_DS4_PREFIX_GB", 2)) * 1073741824.0);
     const size_t prefix_min = (size_t) std::max(1.0, env_num("MAYA_DS4_PREFIX_MIN", 1024));
     bool prefix_disk = prefix_max > 0 && ds4_env("DS4_PREFIX_DISK") != nullptr && std::atoi(ds4_env("DS4_PREFIX_DISK")) != 0;
-    const uint64_t prefix_disk_budget =
-        (uint64_t) (std::max(0.0, env_num("MAYA_DS4_PREFIX_DISK_GB", (double) prefix_budget / 1073741824.0)) * 1073741824.0);
+    const uint64_t prefix_disk_budget = (uint64_t) (std::max(0.0, [&]() {
+        const char* v = ds4_env("DS4_PREFIX_DISK_GB");
+        return v != nullptr && v[0] != '\0' ? std::atof(v) : (double) prefix_budget / 1073741824.0;
+    }()) * 1073741824.0);
     std::filesystem::path prefix_dir;
     if (prefix_disk) {
         const char* pd = ds4_env("DS4_PREFIX_DIR");
@@ -1601,13 +1607,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             ram_total -= prefixes[lru].data.size();
             std::vector<uint8_t>().swap(prefixes[lru].data);
         }
-        // Drop LRU entries when over count, hard RAM budget, or hard disk budget
+        // Drop LRU entries when over count, hard RAM budget, or hard disk budget.
+        // If only disk budget is exceeded, pick the LRU disk-backed entry rather than a RAM-only entry.
         while (!prefixes.empty() &&
                ((int) prefixes.size() > prefix_max || ram_total > prefix_budget ||
                 (prefix_disk && disk_total > prefix_disk_budget))) {
-            size_t lru = 0;
-            for (size_t i = 1; i < prefixes.size(); ++i)
-                if (prefixes[i].used < prefixes[lru].used) lru = i;
+            const bool disk_only = (int) prefixes.size() <= prefix_max && ram_total <= prefix_budget &&
+                                   prefix_disk && disk_total > prefix_disk_budget;
+            size_t lru = SIZE_MAX;
+            for (size_t i = 0; i < prefixes.size(); ++i) {
+                if (disk_only && prefixes[i].path.empty()) continue;
+                if (lru == SIZE_MAX || prefixes[i].used < prefixes[lru].used) lru = i;
+            }
+            if (lru == SIZE_MAX) break;
             ram_total -= prefixes[lru].data.size();
             if (!prefixes[lru].path.empty()) {
                 disk_total -= prefixes[lru].disk_bytes;
@@ -1974,7 +1986,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const char* rc_from = "none";
         const char* rc_miss = "none";
         size_t rc_first_diff = 0, rc_best_match = 0;
-        maya::ds4::Model::ReadDiag rd0;
+        maya::ds4::Model::ReadDiag rd_acc;
+        int64_t lent_back_acc = 0;
+        double lent_back_ms_acc = 0.0;
     };
     static const int branch_mark_mode = [] {
         const char* v = ds4_env("DS4_BRANCH_MARK");
@@ -1989,27 +2003,22 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : 0;
     }();
     const auto emit_read_stats = [&](long long rid, double read_ms, const Prompt& P) {
-        const auto rd = m.read_diag();
         const auto gd = m.graph_diag();
-        const auto& se = m.stats();
-        const int d_runs = std::max(0, rd.runs - P.rd0.runs);
-        const int d_win = std::max(0, rd.win_runs - P.rd0.win_runs);
-        const int d_chk = std::max(0, rd.chunk_runs - P.rd0.chunk_runs);
+        const int d_runs = std::max(0, P.rd_acc.runs);
+        const int d_win = std::max(0, P.rd_acc.win_runs);
+        const int d_chk = std::max(0, P.rd_acc.chunk_runs);
         const char* path = d_win > 0 && d_chk > 0 ? "mixed"
                          : d_chk > 0 ? "chunks"
                          : d_win > 0 ? "windows" : "none";
         std::string devs_s;
-        for (size_t i = 0; i < rd.devs.size(); ++i) {
-            const auto& dv = rd.devs[i];
-            const int64_t c0 = i < P.rd0.devs.size() ? P.rd0.devs[i].copied : 0;
-            const int64_t s0 = i < P.rd0.devs.size() ? P.rd0.devs[i].skipped : 0;
-            const double m0 = i < P.rd0.devs.size() ? P.rd0.devs[i].stream_mb : 0.0;
+        for (size_t i = 0; i < P.rd_acc.devs.size(); ++i) {
+            const auto& dv = P.rd_acc.devs[i];
             if (i > 0) devs_s += ',';
             char b[96];
             std::snprintf(b, sizeof b, "%d:%lld:%lld:%.1f", dv.dev_id,
-                          (long long) std::max<int64_t>(0, dv.copied - c0),
-                          (long long) std::max<int64_t>(0, dv.skipped - s0),
-                          std::max(0.0, dv.stream_mb - m0));
+                          (long long) std::max<int64_t>(0, dv.copied),
+                          (long long) std::max<int64_t>(0, dv.skipped),
+                          std::max(0.0, dv.stream_mb));
             devs_s += b;
         }
         if (devs_s.empty()) devs_s = "none";
@@ -2018,12 +2027,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     "lent_back=%lld lent_back_ms=%.1f rows=%lld,%lld,%lld,%lld,%lld "
                     "reuse=%s miss=%s first_diff=%zu best_match=%zu graphs=%d:%d:%u:%d:%d\n",
                     rid, path, d_runs, read_toks, P.pic_ms, read_ms, devs_s.c_str(),
-                    (long long) (se.lent_back - P.s0.lent_back), se.lent_back_ms - P.s0.lent_back_ms,
-                    (long long) std::max<int64_t>(0, rd.row_hist[0] - P.rd0.row_hist[0]),
-                    (long long) std::max<int64_t>(0, rd.row_hist[1] - P.rd0.row_hist[1]),
-                    (long long) std::max<int64_t>(0, rd.row_hist[2] - P.rd0.row_hist[2]),
-                    (long long) std::max<int64_t>(0, rd.row_hist[3] - P.rd0.row_hist[3]),
-                    (long long) std::max<int64_t>(0, rd.row_hist[4] - P.rd0.row_hist[4]),
+                    (long long) std::max<int64_t>(0, P.lent_back_acc), std::max(0.0, P.lent_back_ms_acc),
+                    (long long) std::max<int64_t>(0, P.rd_acc.row_hist[0]),
+                    (long long) std::max<int64_t>(0, P.rd_acc.row_hist[1]),
+                    (long long) std::max<int64_t>(0, P.rd_acc.row_hist[2]),
+                    (long long) std::max<int64_t>(0, P.rd_acc.row_hist[3]),
+                    (long long) std::max<int64_t>(0, P.rd_acc.row_hist[4]),
                     P.rc_from, P.rc_miss, P.rc_first_diff, P.rc_best_match,
                     gd.on ? 1 : 0, gd.armed ? 1 : 0, gd.launched, gd.recaps, gd.capfails);
     };
@@ -2044,7 +2053,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         P.rc_miss = "none";
         P.rc_first_diff = 0;
         P.rc_best_match = 0;
-        P.rd0 = m.read_diag();
+        P.rd_acc = {};
+        P.lent_back_acc = 0;
+        P.lent_back_ms_acc = 0.0;
         std::vector<Pic>& pics = P.pics;
         {
             std::string e;
@@ -2357,7 +2368,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             bool pic_before = false;
             for (const Pic& q : pics)
                 if (q.start < bp) pic_before = true;
-            if (!pic_before && bp >= (int64_t) from + branch_mark_min && bp < (int64_t) r.ids.size() - 1) {
+            // In mode 1 (non-shared branch mark), never place a cut before r.shared or prefix_keep() will skip it.
+            const bool before_shared = branch_mark_mode == 1 && r.shared > (long long) from && bp < (int64_t) r.shared;
+            if (!pic_before && !before_shared && bp >= (int64_t) from + branch_mark_min && bp < (int64_t) r.ids.size() - 1) {
                 asked.push_back(bp);
                 branch_mark_pos = bp;
             }
@@ -2377,8 +2390,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                              m.marks_cap(), (double) m.check_bytes() / 1e6);
             said = true;
         }
-        if (from == 0 && salvage_every > 0 && m.marks_cap() > 0 && r.ids.size() > (size_t) salvage_every) {
-            for (int64_t sp = salvage_every; sp < (int64_t) r.ids.size() - 1; sp += salvage_every) {
+        if (from == 0 && salvage_every > 0 && m.marks_cap() > 0 && r.ids.size() > (size_t) salvage_every &&
+            (int) cuts.size() < m.marks_cap()) {
+            int64_t first_shared = INT64_MAX;
+            for (const maya::ds4::MarkAt& c : cuts)
+                if (c.shared && c.pos < first_shared) first_shared = c.pos;
+            for (int64_t sp = salvage_every; sp < (int64_t) r.ids.size() - 1 && (int) cuts.size() < m.marks_cap();
+                 sp += salvage_every) {
+                if (first_shared < INT64_MAX && sp < first_shared) continue;
                 bool skip_sp = false;
                 for (const Pic& q : pics)
                     if (sp >= q.start && sp < q.start + (int64_t) std::max<size_t>(1, q.len)) skip_sp = true;
@@ -2398,6 +2417,36 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // and shares its start up to one of them
     const auto prompt_piece = [&](Req& r, const std::string& tag, const std::function<bool()>& stop_now, Prompt& P,
                                   size_t piece) -> bool {
+        const auto rd_piece0 = m.read_diag();
+        const auto st_piece0 = m.stats();
+        bool diag_flushed = false;
+        const auto flush_piece_diag = [&]() {
+            if (diag_flushed) return;
+            diag_flushed = true;
+            const auto rd1 = m.read_diag();
+            const auto& st1 = m.stats();
+            P.rd_acc.runs += std::max(0, rd1.runs - rd_piece0.runs);
+            P.rd_acc.win_runs += std::max(0, rd1.win_runs - rd_piece0.win_runs);
+            P.rd_acc.chunk_runs += std::max(0, rd1.chunk_runs - rd_piece0.chunk_runs);
+            for (int bi = 0; bi < 5; ++bi)
+                P.rd_acc.row_hist[bi] += std::max<int64_t>(0, rd1.row_hist[bi] - rd_piece0.row_hist[bi]);
+            if (P.rd_acc.devs.size() < rd1.devs.size()) P.rd_acc.devs.resize(rd1.devs.size());
+            for (size_t i = 0; i < rd1.devs.size(); ++i) {
+                P.rd_acc.devs[i].dev_id = rd1.devs[i].dev_id;
+                const int64_t c0 = i < rd_piece0.devs.size() ? rd_piece0.devs[i].copied : 0;
+                const int64_t s0 = i < rd_piece0.devs.size() ? rd_piece0.devs[i].skipped : 0;
+                const double m0 = i < rd_piece0.devs.size() ? rd_piece0.devs[i].stream_mb : 0.0;
+                P.rd_acc.devs[i].copied += std::max<int64_t>(0, rd1.devs[i].copied - c0);
+                P.rd_acc.devs[i].skipped += std::max<int64_t>(0, rd1.devs[i].skipped - s0);
+                P.rd_acc.devs[i].stream_mb += std::max(0.0, rd1.devs[i].stream_mb - m0);
+            }
+            P.lent_back_acc += std::max<int64_t>(0, st1.lent_back - st_piece0.lent_back);
+            P.lent_back_ms_acc += std::max(0.0, st1.lent_back_ms - st_piece0.lent_back_ms);
+        };
+        struct PieceDiagGuard {
+            const decltype(flush_piece_diag)& fn;
+            ~PieceDiagGuard() { fn(); }
+        } piece_diag_guard_{flush_piece_diag};
         const size_t total = r.ids.size();
         const size_t from = P.from;
         const double t0 = P.t0;
@@ -2564,6 +2613,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::fprintf(stderr, "maya ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
                              total, now_ms() - t0, back ? "; the conversation before it is kept" : "");
             end_note();
+            flush_piece_diag();
             emit_read_stats(r.rid, now_ms() - t0, P);
             std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), total, now_ms() - t0,
                         back ? std::min<size_t>(from, (size_t) keep) : (size_t) 0);

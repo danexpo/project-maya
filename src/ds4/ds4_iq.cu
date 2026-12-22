@@ -2564,11 +2564,13 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
             }
         }
         static const int dn_rw = [] {
-            const char* e = std::getenv("DS4_IQ_DN_RW");
+            const char* e = std::getenv("MAYA_DS4_IQ_DN_RW");
+            if (!e) e = std::getenv("DS4_IQ_DN_RW");
             return e != nullptr && std::atoi(e) == 4 ? 4 : 2;
         }();
         static const int dn_rp = [] {
-            const char* e = std::getenv("DS4_IQ_DN_RP");
+            const char* e = std::getenv("MAYA_DS4_IQ_DN_RP");
+            if (!e) e = std::getenv("DS4_IQ_DN_RP");
             const int v = e != nullptr ? std::atoi(e) : 1;
             return v == 4 ? 4 : v == 2 ? 2 : 1;
         }();
@@ -2629,7 +2631,8 @@ void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
     else if (ne <= 8) {
         if constexpr (T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S || T == kIQ1_S) {
             static const bool rw4 = [] {
-                const char* e = std::getenv("DS4_IQ_DN_RW");
+                const char* e = std::getenv("MAYA_DS4_IQ_DN_RW");
+            if (!e) e = std::getenv("DS4_IQ_DN_RW");
                 return e != nullptr && std::atoi(e) == 4;
             }();
             if (rw4) { launch_dn<T, 6>(a, grid, s); return; }

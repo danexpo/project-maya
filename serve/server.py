@@ -2411,6 +2411,9 @@ class StrataEngine:
                         break
                     if line is None or line.startswith("ERR "):
                         break
+                    if line.startswith("NOTE read-stats "):
+                        self._parse_read_stats(line)
+                        continue
                     if line.startswith("DP "):
                         self._parse_dp("DP " + line.split(None, 2)[2])
                         continue
@@ -6165,7 +6168,10 @@ class Service:
                     think_budget = min(top, max(think_budget, int(max_new) - THINK_LONG_RESERVE))
                 # a turn that brings a new picture (prepare's _picture_turn) may get a lower budget: DeepSeek V4.1 at
                 # Low can reason through 6000 tokens over one screenshot without answering. 0 or unset = off
-                picture_budget = int(os.environ.get("MAYA_PICTURE_THINK_BUDGET", "0") or 0)
+                try:
+                    picture_budget = int(os.environ.get("MAYA_PICTURE_THINK_BUDGET", "0") or 0)
+                except ValueError:
+                    picture_budget = 0
                 if budgeted and picture_budget > 0 and (sampling or {}).get("_picture_turn"):
                     think_budget = min(think_budget, picture_budget)
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)

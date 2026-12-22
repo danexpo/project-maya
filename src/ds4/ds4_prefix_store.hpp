@@ -226,7 +226,9 @@ inline bool prefix_meta_write(const std::string& meta_path, const std::string& s
 }
 
 inline bool prefix_meta_read(const std::string& meta_path, const std::string& expected_slot_id,
-                             uint64_t max_tokens, PrefixDiskMeta& out, uint64_t max_bytes = UINT64_MAX) {
+                             uint64_t max_tokens, PrefixDiskMeta& out, uint64_t max_bytes = UINT64_MAX,
+                             bool* foreign_slot = nullptr) {
+    if (foreign_slot) *foreign_slot = false;
     std::ifstream f(meta_path, std::ios::binary);
     if (!f) return false;
     uint64_t m0 = 0, m1 = 0, sid_len = 0, abl_len = 0, ntok = 0;
@@ -235,10 +237,13 @@ inline bool prefix_meta_read(const std::string& meta_path, const std::string& ex
     const uint64_t tok_cap = std::min<uint64_t>(max_tokens, kPrefixHardMaxTokens);
     if (!f.read((char*) &m0, 8) || m0 != kPrefixMetaMagic) return false;
     if (!f.read((char*) &ver, 4) || !f.read((char*) &pad, 4) || ver != kPrefixMetaVersion || pad != 0) return false;
-    if (!f.read((char*) &sid_len, 8) || sid_len != expected_slot_id.size() || sid_len > kPrefixMaxSlotId) return false;
+    if (!f.read((char*) &sid_len, 8) || sid_len > kPrefixMaxSlotId) return false;
     std::string sid(sid_len, '\0');
     if (sid_len > 0 && !f.read(sid.data(), (std::streamsize) sid_len)) return false;
-    if (sid != expected_slot_id) return false;
+    if (sid != expected_slot_id) {
+        if (foreign_slot) *foreign_slot = true;
+        return false;
+    }
     if (!f.read((char*) &abl_len, 8) || abl_len > kPrefixMaxAbl) return false;
     std::string abl(abl_len, '\0');
     if (abl_len > 0 && !f.read(abl.data(), (std::streamsize) abl_len)) return false;
@@ -412,9 +417,13 @@ inline std::vector<PrefixDiskMeta> prefix_disk_scan(const std::filesystem::path&
         std::error_code e_bin;
         const bool bin_ok = fs::is_regular_file(bin, e_bin) && !e_bin;
         const uint64_t have = bin_ok ? (uint64_t) fs::file_size(bin, e_bin) : 0;
-        if (bin_ok && !e_bin && prefix_meta_read(p, expected_slot_id, max_tokens, meta, max_bytes) &&
+        bool foreign_slot = false;
+        if (bin_ok && !e_bin && prefix_meta_read(p, expected_slot_id, max_tokens, meta, max_bytes, &foreign_slot) &&
             have == meta.bytes && age_days <= max_age_days) {
             found.push_back(std::move(meta));
+        } else if (foreign_slot) {
+            // Preserve valid prefix entries owned by a different model sharing MAYA_DS4_PREFIX_DIR.
+            continue;
         } else {
             ++refused_out;
             fs::remove(p, e2);

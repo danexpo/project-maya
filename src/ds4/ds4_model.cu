@@ -7817,6 +7817,7 @@ struct Model::Impl {
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
         read_split_setup();
         rs_setup();
+        audit_inactive_env();
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
         reset();
         blas_warm_start();
@@ -9183,7 +9184,11 @@ struct Model::Impl {
         const int di = (int) (&d - devs.data());   // (c.dev: the flow's chunks only)
         for (const Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m)
-                if (member(l0, m).dev == di) FF = std::max(FF, member(l0, m).ffn);
+                if (member(l0, m).dev == di) {
+                    FF = std::max(FF, member(l0, m).ffn);
+                    if (tp_miss_balance_env() && l0.nm == 2)
+                        FF = std::max(FF, member(l0, 1 - m).ffn);
+                }
         static const int R = std::getenv("DS4_FAT_PIECE") ? std::max(64, std::atoi(std::getenv("DS4_FAT_PIECE"))) : 1024;
         if (cudaSetDevice(d.id) != cudaSuccess || cudaMalloc(&c.fat_w, (size_t) 2 * FF * D * 2) != cudaSuccess ||
             cudaMalloc(&c.fat_x, (size_t) R * D * 2) != cudaSuccess ||
@@ -11140,8 +11145,8 @@ struct Model::Impl {
                      (double) rs_rows * (2 * g.dim + 2 * kPicks) * 4 / 1e6, fs, devs[0].id, rs_took[0] / 1e6, devs[1].id,
                      rs_took[1] / 1e6);
     }
-    // the pinned rows for chunks of up to T tokens (at load, for the whole chunk: a pin while the GPUs run can stall
-    // their queues for seconds - 11-09, two 0.3 GB pins before a 14K read: 16 s of the process's queues evicted)
+    // the pinned rows for chunks of up to T tokens (allocated at load for the whole chunk: pinning
+    // mid-run while GPUs are busy can stall hardware queues for seconds)
     bool rs_pin(int T) {
         rs_unpin();
         const size_t rows = ((size_t) T + 1023) & ~(size_t) 1023, D = (size_t) g.dim;
@@ -15296,6 +15301,37 @@ struct Model::Impl {
         return true;
     }
 
+    void audit_inactive_env() const {
+        auto env_on = [](const char* k) {
+            const char* v = ds4_env(k);
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        };
+        std::string dead;
+        auto note_dead = [&](const char* k, const char* why) {
+            if (!dead.empty()) dead += ", ";
+            dead += k;
+            dead += " (";
+            dead += why;
+            dead += ")";
+        };
+#if !defined(MAYA_USE_HIP)
+        if (env_on("DS4_EXPERT_MMQ")) note_dead("DS4_EXPERT_MMQ", "HIP-only");
+        if (env_on("DS4_MMQ_IQ2XS")) note_dead("DS4_MMQ_IQ2XS", "HIP-only");
+        if (env_on("DS4_PROMPT_F16")) note_dead("DS4_PROMPT_F16", "HIP-only");
+        if (env_on("DS4_HIP_ATTN_DOT2")) note_dead("DS4_HIP_ATTN_DOT2", "HIP-only");
+        if (env_on("DS4_INDEX_SDOT4")) note_dead("DS4_INDEX_SDOT4", "HIP-only");
+#else
+        if (env_on("DS4_GRAPHS")) note_dead("DS4_GRAPHS", "CUDA-only");
+        if (env_on("DS4_ATTN_V7_PACKED")) note_dead("DS4_ATTN_V7_PACKED", "CUDA-only");
+        if (env_on("DS4_INDEX_DP4A")) note_dead("DS4_INDEX_DP4A", "CUDA-only");
+        if (env_on("DS4_Q8MV_EXACT_NC")) note_dead("DS4_Q8MV_EXACT_NC", "CUDA-only");
+#endif
+        int max_gsz = 1;
+        for (const Group& G : groups) max_gsz = std::max(max_gsz, G.arb.nm);
+        if (max_gsz > 1 && env_on("DS4_ATTN_OL")) note_dead("DS4_ATTN_OL", "inactive under TP>1");
+        if (!dead.empty())
+            std::fprintf(stderr, "ds4: inactive env flags on this backend/layout: %s\n", dead.c_str());
+    }
     std::string describe() const {
         std::ostringstream s;
         if (!abl_what.empty()) s << abl_what << "\n";
@@ -15354,34 +15390,6 @@ struct Model::Impl {
                           d.id, two, a, b, tp, (int) di == head_dev ? " + head" : "", dr, d.weights / 1e9, d.experts / 1e9, ev, et,
                           d.caches / 1e9, frs);
             s << line;
-            if (di == 0) {
-                auto env_on = [](const char* k) {
-                    const char* v = std::getenv(k);
-                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
-                };
-                std::string dead;
-                auto note_dead = [&](const char* k, const char* why) {
-                    if (!dead.empty()) dead += ", ";
-                    dead += k;
-                    dead += " (";
-                    dead += why;
-                    dead += ")";
-                };
-#if !defined(MAYA_USE_HIP)
-                if (env_on("MAYA_DS4_EXPERT_MMQ")) note_dead("MAYA_DS4_EXPERT_MMQ", "HIP-only");
-                if (env_on("MAYA_DS4_MMQ_IQ2XS")) note_dead("MAYA_DS4_MMQ_IQ2XS", "HIP-only");
-                if (env_on("MAYA_DS4_PROMPT_F16")) note_dead("MAYA_DS4_PROMPT_F16", "HIP-only");
-                if (env_on("DS4_HIP_ATTN_DOT2")) note_dead("DS4_HIP_ATTN_DOT2", "HIP-only");
-                if (env_on("DS4_INDEX_SDOT4")) note_dead("DS4_INDEX_SDOT4", "HIP-only");
-#else
-                if (env_on("MAYA_DS4_GRAPHS")) note_dead("MAYA_DS4_GRAPHS", "CUDA-only");
-                if (env_on("DS4_SMCOPY_IN")) note_dead("DS4_SMCOPY_IN", "CUDA-only");
-                if (env_on("MAYA_DS4_ATTN_V7_PACKED")) note_dead("MAYA_DS4_ATTN_V7_PACKED", "CUDA-only");
-#endif
-                if (gsz > 1 && env_on("MAYA_DS4_ATTN_OL")) note_dead("MAYA_DS4_ATTN_OL", "inactive under TP>1");
-                if (!dead.empty())
-                    std::fprintf(stderr, "ds4: inactive env flags on this backend/layout: %s\n", dead.c_str());
-            }
         }
         int nh = 0;
         size_t hb_ = 0;
@@ -29472,7 +29480,6 @@ struct Model::Impl {
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;   // (none: the flow streams)
-        const size_t flow_dma_start = c.n_dma;
         const size_t hb = chunk_hand_bytes();
         // the Engram rows: (layer, chunk) after (layer, chunk) in the run's order, each read on a helper thread while
         // the one before runs (slot u % 2, once unit u - 2's copy of it is done)
@@ -29577,8 +29584,7 @@ struct Model::Impl {
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
         if ((size_t) di < read_diag_devs.size()) {
             read_diag_devs[(size_t) di].dev_id = d.id;
-            const int64_t dev_copied = c.flow ? (int64_t) (c.n_dma >= flow_dma_start ? c.n_dma - flow_dma_start : 0)
-                                              : (int64_t) S.copied;
+            const int64_t dev_copied = c.flow ? (int64_t) c.n_dma : (int64_t) S.copied;
             read_diag_devs[(size_t) di].copied += dev_copied;
             read_diag_devs[(size_t) di].skipped += (int64_t) S.skipped;
             read_diag_devs[(size_t) di].stream_mb += (c.stream_bytes - stream_start) / 1e6;
@@ -29608,7 +29614,6 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;
         const double stream_start = c.stream_bytes;
-        const size_t flow_dma_start = c.n_dma;
         const int B = std::max(1, c.ring_n / c.ring_parts);
         // (DS4_RUN_TRACE: this device's timeline of the run - each chunk's first layer and its end on the compute stream,
         //  the streamed experts' copies done on the copy stream - from events at the run's start, printed at its end)
@@ -30466,8 +30471,7 @@ struct Model::Impl {
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
         if ((size_t) di < read_diag_devs.size()) {
             read_diag_devs[(size_t) di].dev_id = d.id;
-            const int64_t dev_copied = c.flow ? (int64_t) (c.n_dma >= flow_dma_start ? c.n_dma - flow_dma_start : 0)
-                                              : (int64_t) S.copied;
+            const int64_t dev_copied = c.flow ? (int64_t) c.n_dma : (int64_t) S.copied;
             read_diag_devs[(size_t) di].copied += dev_copied;
             read_diag_devs[(size_t) di].skipped += (int64_t) S.skipped;
             read_diag_devs[(size_t) di].stream_mb += (c.stream_bytes - stream_start) / 1e6;
@@ -33611,9 +33615,9 @@ struct Model::Impl {
         // (DS4_READ_ASSIST: whether this run shares - one chunk of a plan of one, no read split, not a pool part; off again on every way out)
         rs_arm((int) run.T.size(), run.T[0], lm, split_multi || !read_split_run.home.empty() || !read_split_run.pinned.empty() ||
                part_run || part_srv);
-        struct RsEnd {   // (every way out: the share's jobs ended and their GPU work done before the run's state is let go -
-            Impl* p;     //  a failed run's cleanup must not race a share still reading or writing; 11-09 SH10: a failure
-            ~RsEnd() {   //  injected under --no-expert-cache was followed by a GPU read fault, 2 of 2 - unverified fix)
+        struct RsEnd {   // (every way out: quiesce share jobs and their GPU work before releasing run state so
+            Impl* p;     //  cleanup on error never races an in-flight read-assist worker)
+            ~RsEnd() {
                 if (p->rs_run) p->rs_quiesce();
                 p->rs_run = false;
             }
@@ -34589,6 +34593,8 @@ struct Model::Impl {
     static constexpr int64_t kGraphFirstPos = 64;   // the first windows: their shapes churn, graphs wait them out
     bool graphs_on = false, graphs_ready = false, graphs_armed = true;
     int graphs_recaps = 0, graphs_consec_recaps = 0, graphs_capfails = 0;
+    uint64_t graphs_churn_bits = 0;   // sliding 64-window bitmask: 1 = recap or bucket eviction, 0 = replay hit
+    int graphs_churn_seen = 0;
     unsigned graphs_fuse_n = 0;   // (MAYA_DS4_GRAPHS_FUSE, the disarm test hook's counter)
     std::vector<GraphWin> gwins;
     GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
@@ -34713,6 +34719,8 @@ struct Model::Impl {
         graphs_win_n = 0;
         graphs_launched = 0;
         graphs_consec_recaps = 0;
+        graphs_churn_bits = 0;
+        graphs_churn_seen = 0;
     }
     // the fill's entries against the bucket's: the shape must hold - the same kernels in the same order, each
     // static site's own grid and parameter list unchanged (a shape that moves is a site misjudged static, and the
@@ -35274,6 +35282,7 @@ struct Model::Impl {
         };
         GraphWin* w = nullptr;
         bool w_was_recap = false;   // (this window's promotion replaced a bucket - the recap budget reads it)
+        bool w_was_evict = false;   // (this window evicted the oldest bucket because all kGraphWins were full)
         int bent_ix = -1;   // (the fuse hook's bent entry, for its un-bend's trace)
         for (GraphWin& b : gwins)
             if (!b.mem.empty() && b.seq == (unsigned) sq_bound && b.T == (unsigned) T && b.spec == spec_win &&
@@ -35424,6 +35433,8 @@ struct Model::Impl {
                     ++graphs_launched;
                 }
                 graphs_consec_recaps = 0;
+                graphs_churn_bits <<= 1;
+                if (graphs_churn_seen < 64) ++graphs_churn_seen;
                 return true;
             }
             err.clear();
@@ -35443,9 +35454,11 @@ struct Model::Impl {
             // (a shape that keeps leaving its buckets disarms graphs - but only after this window's promotion
             //  ran: the capture below is the window's one advancing traversal on this path, and an eager retry
             //  would advance it again.  The budget is checked after the launch below)
-        } else if (gwins.size() >= (size_t) kGraphWins) {   // (no room: the oldest bucket is evicted - the window
-            w = &gwins.front();   //  recaps for its own bucket, a rare shape worth an evicted common one)
+        } else if (gwins.size() >= (size_t) kGraphWins) {   // (no room: rotate oldest bucket to back and reuse it)
+            std::rotate(gwins.begin(), gwins.begin() + 1, gwins.end());
+            w = &gwins.back();
             drop(*w);
+            w_was_evict = true;
         } else {
             gwins.emplace_back();
             w = &gwins.back();
@@ -35593,8 +35606,15 @@ struct Model::Impl {
             }
             ++graphs_launched;
         }
-        if (w_was_recap && graphs_consec_recaps > kGraphReCap)
-            disarm("a shape that keeps leaving its buckets");
+        if (w_was_recap || w_was_evict) {
+            graphs_churn_bits = (graphs_churn_bits << 1) | 1ULL;
+            if (graphs_churn_seen < 64) ++graphs_churn_seen;
+            int churn_n = 0;
+            for (uint64_t b = graphs_churn_bits; b != 0; b &= (b - 1)) ++churn_n;
+            if ((w_was_recap && graphs_consec_recaps > kGraphReCap) ||
+                (graphs_churn_seen >= 48 && churn_n > 32))
+                disarm("a shape that keeps leaving or evicting its buckets");
+        }
         return true;
     }
 #else
