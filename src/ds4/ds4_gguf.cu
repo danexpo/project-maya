@@ -1968,8 +1968,29 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         else pdl_launch(bf16_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
     }
 }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+template <int NC>
+void q8_mv_exact(const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t s) {
+    const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
+    if (vec) pdl_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
+    else pdl_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
+}
+#endif
 void mv_set(int f, const BfJobs& J, int nj, int max_n, int max_c, bool vec, cudaStream_t s) {
     if (nj == 0) return;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (f == 2 && (max_c == 3 || max_c == 5 || max_c == 6)) {
+        static const bool exact_nc = [] {
+            const char* v = std::getenv("DS4_Q8MV_EXACT_NC");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        if (exact_nc && !q8_tc_dev()) {
+            if (max_c == 3) { q8_mv_exact<3>(J, nj, max_n, vec, s); return; }
+            if (max_c == 5) { q8_mv_exact<5>(J, nj, max_n, vec, s); return; }
+            if (max_c == 6) { q8_mv_exact<6>(J, nj, max_n, vec, s); return; }
+        }
+    }
+#endif
     if (max_c <= 1) mv_launch<1>(f, J, nj, max_n, vec, s);
     else if (max_c <= 2) mv_launch<2>(f, J, nj, max_n, vec, s);
     else if (max_c <= 4) mv_launch<4>(f, J, nj, max_n, vec, s);

@@ -9,11 +9,14 @@
 //   DS4_INDEX_TC=1 build/ds4_index_score_tc   (CUDA: the engine's default is the CUDA cores' kernel; RDNA 3 / 3.5:
 //   the WMMAs' by default, DS4_INDEX_TC=0 off)
 #include "ds4_kernels.cuh"
+#include "ds4_pdl.cuh"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <random>
 #include <vector>
 
@@ -35,6 +38,20 @@ int main() {
     cudaDeviceProp prop{};
     cudaGetDevice(&dev);
     cudaGetDeviceProperties(&prop, dev);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    const char* dp_env = std::getenv("DS4_INDEX_DP4A");
+    const bool dp4a = dp_env && std::strcmp(dp_env, "1") == 0;
+    if (dp4a && (prop.major != 7 || prop.minor != 0)) {
+        std::fprintf(stderr, "DP4A test requires sm_70\n");
+        return 2;
+    }
+    if (dp4a && index_rows_ok()) {
+        std::fprintf(stderr, "DP4A dispatch gate is inactive\n");
+        return 2;
+    }
+#else
+    const bool dp4a = false;
+#endif
 #if defined(MAYA_USE_HIP)
     std::printf("device %d: %s (%s)\n", dev, prop.name, prop.gcnArchName);
 #else
@@ -54,6 +71,15 @@ int main() {
     cases.push_back(Case{32768, 5, false});
     cases.push_back(Case{131072, 5, false});
 #endif
+    if (dp4a) {
+        cases.clear();
+        for (int n : {16384, 131072, 367000, 524288})
+            for (int T : {1, 4, 6}) cases.push_back(Case{n, T, false});
+        for (int T : {2, 3, 5}) cases.push_back(Case{131073, T, false});
+        for (int T : {1, 4, 6}) cases.push_back(Case{524288, T, true});
+        cases.push_back(Case{32773, 6, false, true});
+        cases.push_back(Case{16645, 4, false});
+    }
     for (Case cs : cases) {
         const int n = cs.n, T = cs.T, blk = 8, nb = (n + blk - 1) / blk;
         std::vector<uint8_t> keys((size_t) n * RB);
@@ -110,25 +136,57 @@ int main() {
             cudaMemcpy(dc, cand.data(), cand.size() * 4, cudaMemcpyHostToDevice);
         }
         const Rows& r = cs.cand ? cl : lim;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (dp4a) {
+            graphs::Journal journal;
+            graphs::t_journal = &journal;
+            graphs::t_mode = graphs::Mode::kFill;
+            index_score(dq, dw, dk, H, HD, T, ncols, dc, cmax, cs.cand ? blk : 1, r, o2, ncols, nullptr, kKvFp4p, true);
+            graphs::t_mode = graphs::Mode::kEager;
+            graphs::t_journal = nullptr;
+            const bool mq = !cs.cand && T > 1;
+            const int nargs = mq ? 7 : 10;
+            if (journal.bad || journal.e.size() != 1 || !journal.e[0].dyn || journal.e[0].n != nargs ||
+                journal.e[0].grid.y != (unsigned) (mq ? 1 : T) || journal.e[0].smem != 0) {
+                std::fprintf(stderr, "Incorrect DP4A dispatch, n=%d T=%d\n", n, T);
+                return 1;
+            }
+        }
+#endif
         index_score(dq, dw, dk, H, HD, T, ncols, dc, cmax, cs.cand ? blk : 1, r, o1, ncols, nullptr, kKvFp4p, false);
         cudaEvent_t a, b;
         cudaEventCreate(&a);
         cudaEventCreate(&b);
         float ms[2] = {};
         for (int tc = 0; tc < 2; ++tc) {
-            cudaEventRecord(a);
-            for (int it = 0; it < 20; ++it)
+            auto launch = [&] {
                 index_score(dq, dw, dk, H, HD, T, ncols, dc, cmax, cs.cand ? blk : 1, r, tc ? o2 : o1, ncols, nullptr,
                             kKvFp4p, tc == 1);
-            cudaEventRecord(b);
-            cudaEventSynchronize(b);
-            cudaEventElapsedTime(&ms[tc], a, b);
+            };
+            for (int it = 0; it < 5; ++it) launch();
+            float trials[5];
+            for (int rep = 0; rep < 5; ++rep) {
+                cudaEventRecord(a);
+                for (int it = 0; it < 20; ++it) launch();
+                cudaEventRecord(b);
+                const cudaError_t err = cudaEventSynchronize(b);
+                if (err != cudaSuccess) {
+                    std::fprintf(stderr, "CUDA error: %s\n", cudaGetErrorString(err));
+                    return 1;
+                }
+                cudaEventElapsedTime(&trials[rep], a, b);
+            }
+            std::sort(trials, trials + 5);
+            ms[tc] = trials[2];
         }
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
         std::vector<float> h1((size_t) T * ncols), h2(h1.size());
         cudaMemcpy(h1.data(), o1, h1.size() * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(h2.data(), o2, h2.size() * 4, cudaMemcpyDeviceToHost);
         bool masks = true;
-        double worst = 0.0, agree = 0.0;
+        double worst = 0.0, agree = 0.0, max_abs = 0.0;
+        int min_overlap = k;
         for (int t = 0; t < T; ++t) {
             const float* x = h1.data() + (size_t) t * ncols;
             const float* y = h2.data() + (size_t) t * ncols;
@@ -136,8 +194,13 @@ int main() {
             for (int i = 0; i < ncols; ++i)
                 if (std::isfinite(x[i])) mx = std::max(mx, std::fabs(x[i]));
             for (int i = 0; i < ncols; ++i) {
-                if (std::isfinite(x[i]) != std::isfinite(y[i])) masks = false;
-                else if (std::isfinite(x[i])) worst = std::max(worst, (double) std::fabs(x[i] - y[i]) / std::max(mx, 1e-30f));
+                if (std::isfinite(x[i]) && std::isfinite(y[i])) {
+                    const double err = std::fabs((double) x[i] - (double) y[i]);
+                    max_abs = std::max(max_abs, err);
+                    worst = std::max(worst, err / std::max((double) mx, 1e-30));
+                } else if (!(x[i] == -INFINITY && y[i] == -INFINITY)) {
+                    masks = false;
+                }
             }
             std::vector<int> ia(ncols), ib(ncols);
             for (int i = 0; i < ncols; ++i) ia[i] = ib[i] = i;
@@ -148,13 +211,13 @@ int main() {
             std::sort(ib.begin(), ib.begin() + kk);
             std::vector<int> both;
             std::set_intersection(ia.begin(), ia.begin() + kk, ib.begin(), ib.begin() + kk, std::back_inserter(both));
+            min_overlap = std::min(min_overlap, (int) both.size());
             agree += (double) both.size() / kk / T;
         }
-        const bool ok = masks && worst < 2e-5;
-        std::printf("n %6d, %2d rows%s%s: masks %s, worst difference %.2e of the row's largest, top-%d agreement %.4f; "
-                    "%.1f -> %.1f us a call\n", n, T, cs.cand ? ", candidates" : "", cs.edge ? ", scales 0-2" : "",
-                    masks ? "the same" : "DIFFER", worst, k,
-                    agree, 1000.0 * ms[0] / 20, 1000.0 * ms[1] / 20);
+        const bool ok = masks && worst < (dp4a ? 1e-5 : 2e-5) && (!dp4a || min_overlap >= k - 1);
+        std::printf("n=%6d T=%d%s%s abs=%.8g rel=%.3e top%d=%.6f min=%d/%d fp32=%.2fus opt=%.2fus speedup=%.3fx %s\n",
+                    n, T, cs.cand ? " cand" : "", cs.edge ? " edge" : "", max_abs, worst, k, agree, min_overlap, k,
+                    1000.0 * ms[0] / 20, 1000.0 * ms[1] / 20, ms[0] / ms[1], ok ? "PASS" : "FAIL");
         fails += !ok;
         cudaFree(dk);
         cudaFree(dq);
