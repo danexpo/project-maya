@@ -1558,6 +1558,8 @@ class StrataEngine:
             print("[maya] " + line[5:].strip(), flush=True)
             if line.startswith("NOTE reuse-check "):
                 self._reuse_note(line)
+            elif line.startswith("NOTE read-stats "):
+                self._parse_read_stats(line)
             return True
         return False
 
@@ -1761,6 +1763,47 @@ class StrataEngine:
         if dp:
             self.last.update(dp)
             self.dp = None
+        rs = getattr(self, "_last_read_stats", None)
+        if rs is not None:
+            self.last["read_stats"] = rs
+            self._last_read_stats = None
+
+    def _parse_read_stats(self, line: str) -> None:
+        """Parse NOTE read-stats key=value telemetry emitted before DONE."""
+        try:
+            kv = dict(tok.split("=", 1) for tok in line.split()[2:] if "=" in tok)
+            devs = []
+            raw_dev = kv.get("dev", "")
+            if raw_dev and raw_dev != "none":
+                for item in raw_dev.split(","):
+                    parts = item.split(":")
+                    if len(parts) >= 4:
+                        devs.append({"gpu": int(parts[0]), "copied": int(parts[1]),
+                                     "skipped": int(parts[2]), "stream_mb": float(parts[3])})
+            gparts = kv.get("graphs", "0:0:0:0:0").split(":")
+            graphs = {"on": int(gparts[0]), "armed": int(gparts[1]), "launched": int(gparts[2]),
+                      "recaps": int(gparts[3]), "capfails": int(gparts[4])} if len(gparts) >= 5 else {}
+            rparts = [int(x) for x in kv.get("rows", "0,0,0,0,0").split(",") if x.isdigit()]
+            rs = {
+                "path": kv.get("path", "none"),
+                "runs": int(kv.get("runs", "0")),
+                "tokens": int(kv.get("tokens", "0")),
+                "pic_ms": float(kv.get("pic_ms", "0")),
+                "read_ms": float(kv.get("read_ms", "0")),
+                "devs": devs,
+                "lent_back": int(kv.get("lent_back", "0")),
+                "lent_back_ms": float(kv.get("lent_back_ms", "0")),
+                "rows": rparts,
+                "reuse": kv.get("reuse", "none"),
+                "miss": kv.get("miss", "none"),
+                "first_diff": int(kv.get("first_diff", "0")),
+                "best_match": int(kv.get("best_match", "0")),
+                "graphs": graphs,
+            }
+            self._last_read_stats = rs
+            self.latest_graphs = graphs
+        except Exception:
+            pass
 
     @property
     def dp(self) -> dict | None:
@@ -2084,6 +2127,8 @@ class StrataEngine:
                     print("[maya] " + line[5:].strip(), flush=True)
                     if line.startswith("NOTE reuse-check "):  # (MAYA_REUSE_CHECK: this request's own)
                         self._reuse_note(line, (sampling or {}).get("_turns"))
+                    elif line.startswith("NOTE read-stats "):
+                        self._parse_read_stats(line)
                 elif line.startswith("DP "):                 # the drafts' split, right before this request's DONE
                     self._parse_dp(line)
                 elif line.startswith("DONE"):
@@ -3569,6 +3614,9 @@ class Service:
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
+                       "read_experts_streamed": {}, "read_stream_bytes": {},
+                       "read_picture_ms": 0.0, "read_lent_back_ms": 0.0,
+                       "reuse_miss_counts": {}, "reuse_miss_tokens": {},
                        "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
@@ -4769,6 +4817,25 @@ class Service:
             ("lookup_drafts_accepted_total", "lookup_accepted", "Prompt lookup's drafts kept"),
             ("lookup_rounds_total", "lookup_rounds", "Prompt lookup rounds"),
         ) if t.get(key) is not None]
+        for gpu, cnt in sorted((t.get("read_experts_streamed") or {}).items()):
+            rows.append((f'maya:read_experts_streamed_total{{gpu="{gpu}"}}', "counter",
+                         "Experts streamed during prompt reads", cnt))
+        for gpu, nbytes in sorted((t.get("read_stream_bytes") or {}).items()):
+            rows.append((f'maya:read_stream_bytes_total{{gpu="{gpu}"}}', "counter",
+                         "Bytes of experts streamed during prompt reads", nbytes))
+        rows.append(("maya:read_picture_seconds_total", "counter",
+                     "Time spent encoding prompt pictures", (t.get("read_picture_ms") or 0.0) / 1000.0))
+        rows.append(("maya:read_lent_back_seconds_total", "counter",
+                     "Time spent restoring lent VRAM expert slots", (t.get("read_lent_back_ms") or 0.0) / 1000.0))
+        for reason, cnt in sorted((t.get("reuse_miss_counts") or {}).items()):
+            rows.append((f'maya:reuse_miss_total{{reason="{reason}"}}', "counter",
+                         "Zero-reuse prompt reads by reason", cnt))
+        for reason, toks in sorted((t.get("reuse_miss_tokens") or {}).items()):
+            rows.append((f'maya:reuse_miss_tokens_total{{reason="{reason}"}}', "counter",
+                         "Prompt tokens read on zero-reuse misses by reason", toks))
+        lg = getattr(self.engine, "latest_graphs", None) or {}
+        if lg:
+            rows.append(("maya:graphs_armed", "gauge", "1 when CUDA decode graphs are armed", int(bool(lg.get("armed")))))
         rows += [(f"maya:engine_{k}", "counter" if k in self.PROM_STAT_COUNTERS else "gauge", h, stat[k])
                  for k, h in self.PROM_STAT.items()
                  if isinstance(stat.get(k), (int, float)) and not isinstance(stat.get(k), bool)]
@@ -6580,6 +6647,7 @@ class Service:
                             ("lookup_accepted", "lookup_kept"), ("lookup_offered", "lookup_offered"),
                             ("lookup_rounds", "lookup_rounds"), ("draft_positions", "draft_positions"))
                             if src in last}),
+                        **({"read_stats": last["read_stats"]} if last.get("read_stats") else {}),
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
                     t = self.totals
@@ -6591,6 +6659,22 @@ class Service:
                     book = (len(ids), last.get("reused") or 0, n, (sampling or {}).get("_usage"))
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
+                    rs = last.get("read_stats")
+                    if isinstance(rs, dict):
+                        t["read_picture_ms"] = t.get("read_picture_ms", 0.0) + float(rs.get("pic_ms") or 0.0)
+                        t["read_lent_back_ms"] = t.get("read_lent_back_ms", 0.0) + float(rs.get("lent_back_ms") or 0.0)
+                        ex_d = t.setdefault("read_experts_streamed", {})
+                        by_d = t.setdefault("read_stream_bytes", {})
+                        for dv in rs.get("devs") or ():
+                            gkey = str(dv["gpu"])
+                            ex_d[gkey] = ex_d.get(gkey, 0) + int(dv.get("copied") or 0)
+                            by_d[gkey] = by_d.get(gkey, 0.0) + float(dv.get("stream_mb") or 0.0) * 1e6
+                        miss = rs.get("miss")
+                        if miss and miss != "none":
+                            mc = t.setdefault("reuse_miss_counts", {})
+                            mt = t.setdefault("reuse_miss_tokens", {})
+                            mc[miss] = mc.get(miss, 0) + 1
+                            mt[miss] = mt.get(miss, 0) + int(rs.get("tokens") or 0)
                     # the drafts (their DP split too, when the engine reported it): the stat dashboard reads these
                     for k in ("drafts_accepted", "drafts_offered", "dspark_accepted", "dspark_offered",
                               "lookup_accepted", "lookup_offered", "lookup_rounds"):

@@ -8498,30 +8498,6 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
     if (n <= 0 || T < 1 || T > kWin) return false;
     if (!index_rows_ok() || index_sm120a_want(kfmt, n, T, true)) return false;
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    if (tc && kfmt == kKvFp4p && heads == 32 && hd == 128 && T >= 1 && T <= 6 && !lim.tree_on &&
-        ((uintptr_t) q & 15u) == 0 && ((uintptr_t) k & 15u) == 0 && index_dp4a_want()) {
-        const uint8_t* kp = (const uint8_t*) k;
-        const int gx = cdiv(n, kThreads);
-        if (cand != nullptr || T == 1) {
-            pdl_launch(index_score_dp4a_kernel, dim3(gx, T), kThreads, 0, s, q, w, kp, n, cand, cand_stride, blk, lim,
-                       out, out_stride);
-            return;
-        }
-#define IX_DP4A_MQ(N)                                                                                                  \
-        case N:                                                                                                        \
-            pdl_launch(index_score_dp4a_mq_kernel<N>, dim3(gx, 1), kThreads, 0, s, q, w, kp, n, lim, out, out_stride); \
-            return
-        switch (T) {
-            IX_DP4A_MQ(2);
-            IX_DP4A_MQ(3);
-            IX_DP4A_MQ(4);
-            IX_DP4A_MQ(5);
-            IX_DP4A_MQ(6);
-        }
-#undef IX_DP4A_MQ
-    }
-#endif
     const dim3 grid(cdiv(n, kThreads), T);
     if (kfmt == kKvFp4p)
         pdl_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, nullptr,

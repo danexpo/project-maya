@@ -8368,6 +8368,7 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             cudaSetDevice(d.id);
+            if (tp_miss_balance_env()) (void) link_h2d(d);   // populate link_bw before concurrent run_dev threads
             const size_t s0 = d.scratch;   // (this device's chunk buffers: d.prompt, not d.scratch)
             chunks[di] = std::make_unique<Chunk>();
             Chunk& c = *chunks[di];
@@ -8385,6 +8386,8 @@ struct Model::Impl {
                         has_eg = has_eg || l.eg >= 0;
                         has_first = has_first || l.il == 0;
                         stride = std::max(stride, align256(unit(member(l, m))));
+                        if (tp_miss_balance_env() && l.nm == 2)
+                            stride = std::max(stride, align256(unit(member(l, 1 - m))));
                         lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? borrow_on : ((l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ) && x3l && l.n_cls == 1));
                         x3 = x3 || l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ;
                     }
@@ -9511,8 +9514,29 @@ struct Model::Impl {
 
     // a device's streamed experts: batches of ring_n / kParts of each of its layers' CPU-lane experts, chunk by chunk
     // in layer order; the copies run at most kParts batches ahead of the compute
+    static bool tp_miss_balance_env() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_TP_MISS_BALANCE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    bool tp_miss_balance_pair(const Layer& L0, int& fast_m, int& slow_m, double& bw_fast, double& bw_slow) const {
+        if (!tp_miss_balance_env() || L0.nm != 2 || L0.yc_n > 0 || helper_n > 0 || rh_lead) return false;
+        const int d0 = member(L0, 0).dev, d1 = member(L0, 1).dev;
+        if (d0 < 0 || d1 < 0 || (size_t) d0 >= devs.size() || (size_t) d1 >= devs.size()) return false;
+        auto it0 = link_bw.find(devs[(size_t) d0].id), it1 = link_bw.find(devs[(size_t) d1].id);
+        if (it0 == link_bw.end() || it1 == link_bw.end() || it0->second <= 0.0 || it1->second <= 0.0) return false;
+        const double b0 = it0->second, b1 = it1->second;
+        if (b0 >= b1) {
+            fast_m = 0; slow_m = 1; bw_fast = b0; bw_slow = b1;
+        } else {
+            fast_m = 1; slow_m = 0; bw_fast = b1; bw_slow = b0;
+        }
+        return bw_fast / bw_slow >= 1.15;
+    }
     struct Batch {
-        int k = 0, il = 0, j0 = 0, n = 0;   // chunk, layer, its host_list range
+        int k = 0, il = 0, j0 = 0, n = 0, part = 0;   // chunk, layer, its host_list range, member half
     };
     struct Streamer {
         std::vector<Batch> b;
@@ -9538,6 +9562,7 @@ struct Model::Impl {
         bool spec(int k) const { return k >= 0 && (size_t) k < spec_k.size() && spec_k[(size_t) k]; }
         std::vector<int> routed_bounds;
         std::vector<char> routed_cpu_skip;   // hybrid CPU+GPU prefill: 1 = CPU owns host_list[j] (skip PCIe DMA & GPU compute)
+        std::vector<char> routed_bal_skip[2];   // DS4_TP_MISS_BALANCE: per-part skip mask on this device
         // (DS4_READAHEAD_PICKED) batch q's experts read_ahead advises - its routed layer's picked ones that are read
         // from the files - written by the device's thread (ra_publish), then ra_routed past q (release)
         std::vector<std::vector<int>> ra_pick;
@@ -9593,7 +9618,7 @@ struct Model::Impl {
                 continue;
             }
             double nb = 0;
-            if (l0.dev == di) {
+            if (l0.dev == di && bt.part == 0) {
                 if (picked)
                     for (const int e : S.ra_pick[q]) nb += advise(l0, e);
                 else
@@ -9804,18 +9829,22 @@ struct Model::Impl {
             }
             const int half = (int) (S.cp % P);
             const Layer& l0 = L[(size_t) bt.il];
+            int my_mi = 0;
+            for (int m = 0; m < l0.nm; ++m)
+                if (member(l0, m).dev == di) my_mi = m;
             // Preserve the original virtual slots, batches and accumulation order.
             const auto picked = [&](int i) {
                 if (!skip_unpicked || bt.il != S.routed_layer || bt.k != S.routed_chunk) return true;
                 const size_t j = (size_t) (bt.j0 + i);
                 if (j < S.routed_cpu_skip.size() && S.routed_cpu_skip[j]) return false;
+                if (bt.part >= 0 && bt.part < 2 && j < S.routed_bal_skip[bt.part].size() &&
+                    S.routed_bal_skip[bt.part][j])
+                    return false;
                 const size_t v = (size_t) l0.pv_n + j;   // (the streamed ones' virtual slots: from pv_n - slots lent
                                                          //  to a prompt's buffers stream too, plan_streams)
                 return S.routed_bounds[v + 1] > S.routed_bounds[v];
             };
-            int mi = 0;
-            for (int m = 0; m < l0.nm; ++m)
-                if (member(l0, m).dev == di) mi = m;
+            const int mi = bt.part >= 0 && bt.part < l0.nm ? bt.part : my_mi;
             uint8_t* sb = nullptr;   // in place: the batch's regions in the part's staging slots
             bool staged = false;     // (a batch of copies in place, alone: nothing to stage)
             for (int i = 0; i < bt.n && !staged; ++i)
@@ -9863,7 +9892,10 @@ struct Model::Impl {
                 }
             } else {
                 for (int i = 0; i < bt.n; ++i) {
-                    if (!picked(i)) { ++S.skipped; continue; }
+                    if (!picked(i)) {
+                        if (mi == my_mi) ++S.skipped;
+                        continue;
+                    }
                     if (skip_unpicked) ++S.copied;
                     uint8_t* dst = c.ring + ((size_t) half * (c.ring_n / P) + i) * c.ring_stride;
                     if (!copy_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb != nullptr ? sb + (size_t) i * c.stage_stride
@@ -28256,7 +28288,7 @@ struct Model::Impl {
         mcfg.n_vs = hp_v0;
         mcfg.nh_stream = std::max(0, (int) L0.host_list.size() - L0.yc_n);
         const MoeSlabPlan moe_plan = plan_group_moe_slab_ar(mcfg, mlist.data(), nm);
-        const bool moe_slab_on = moe_plan.use_slab;
+        const bool moe_slab_on = moe_plan.use_slab && !tp_miss_balance_env();
         const std::vector<int>& moe_s0 = moe_plan.s0;
         const std::vector<int>& moe_na = moe_plan.na;
         const int n_msl = (int) moe_na.size();
@@ -28688,6 +28720,23 @@ struct Model::Impl {
                 pr[e] += (uint32_t) (b[(size_t) v + 1] - b[(size_t) v]);
             }
             st.experts += (int64_t) T * l.k_exp;
+            // Per-request row-count histogram for streamed (non-VRAM) experts
+            {
+                int64_t rh[5] = {};
+                const int nh = (int) L0.host_list.size();
+                for (int j = L0.yc_n; j < nh; ++j) {
+                    const int v = L0.pv_n + j;
+                    const int cnt = b[(size_t) v + 1] - b[(size_t) v];
+                    if (cnt <= 0) continue;
+                    if (cnt == 1) ++rh[0];
+                    else if (cnt <= 3) ++rh[1];
+                    else if (cnt <= 7) ++rh[2];
+                    else if (cnt <= 15) ++rh[3];
+                    else ++rh[4];
+                }
+                for (int bi = 0; bi < 5; ++bi)
+                    if (rh[bi] > 0) read_diag_rows[bi].fetch_add(rh[bi], std::memory_order_relaxed);
+            }
             if (c.flow && wp.k + 1 == (int) c.fl_T.size()) {   // (a run's last chunk: its last rows' picks, warm_after)
                 const int w = std::min(T, kWarmRows);
                 L0.last_picks.resize((size_t) w * kPicks);
@@ -28757,6 +28806,43 @@ struct Model::Impl {
             S.routed_chunk = wp.k;
             S.routed_bounds = b;
             S.routed_cpu_skip.clear();
+            S.routed_bal_skip[0].clear();
+            S.routed_bal_skip[1].clear();
+            {
+                int fast_m = 0, slow_m = 1;
+                double bw_fast = 0.0, bw_slow = 0.0;
+                if (!c.flow && tp_miss_balance_pair(L0, fast_m, slow_m, bw_fast, bw_slow)) {
+                    const int nh = (int) L0.host_list.size();
+                    int n_picked = 0;
+                    for (int j = L0.yc_n; j < nh; ++j) {
+                        const int v = L0.pv_n + j;
+                        if (b[(size_t) v + 1] > b[(size_t) v]) ++n_picked;
+                    }
+                    const double u_fast = (double) unit(member(L0, fast_m));
+                    const double u_slow = (double) unit(member(L0, slow_m));
+                    const int m_slow = std::max(0, std::min(n_picked,
+                        (int) std::llround((double) n_picked * ((u_fast + u_slow) / std::max(1.0, u_slow)) /
+                                           (1.0 + bw_fast / bw_slow))));
+                    int j_cut = nh;
+                    if (m_slow < n_picked) {
+                        int seen = 0;
+                        for (int j = L0.yc_n; j < nh; ++j) {
+                            const int v = L0.pv_n + j;
+                            if (b[(size_t) v + 1] > b[(size_t) v]) {
+                                if (seen == m_slow) { j_cut = j; break; }
+                                ++seen;
+                            }
+                        }
+                    }
+                    if (mi == slow_m) {
+                        S.routed_bal_skip[slow_m].assign((size_t) nh, 0);
+                        for (int j = j_cut; j < nh; ++j) S.routed_bal_skip[slow_m][(size_t) j] = 1;
+                    } else if (mi == fast_m) {
+                        S.routed_bal_skip[slow_m].assign((size_t) nh, 0);
+                        for (int j = 0; j < j_cut; ++j) S.routed_bal_skip[slow_m][(size_t) j] = 1;
+                    }
+                }
+            }
             if (cpu_ok) {
                 const int j_min = cpu_plan.j_min;
                 std::vector<int> exp_ids;
@@ -28952,21 +29038,25 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(s, c.filled[half], 0));
             const int v0 = L0.pv_n + bt.j0;
             uint8_t* rbase = c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride;
-            if (n_cpu == 0) {
-                if (!run_set(d, c, l, rbase, v0, c.ring_stride, c.bounds, b.data(), v0, v0 + bt.n, T, err))
+            const Layer& bl = (bt.part >= 0 && bt.part < L0.nm) ? member(L0, bt.part) : l;
+            const bool has_bal = bt.part >= 0 && bt.part < 2 && !S.routed_bal_skip[bt.part].empty();
+            if (n_cpu == 0 && !has_bal) {
+                if (!run_set(d, c, bl, rbase, v0, c.ring_stride, c.bounds, b.data(), v0, v0 + bt.n, T, err))
                     return false;
             } else {
+                const auto skip_j = [&](int i) {
+                    const size_t j = (size_t) (bt.j0 + i);
+                    if (j < S.routed_cpu_skip.size() && S.routed_cpu_skip[j]) return true;
+                    if (has_bal && j < S.routed_bal_skip[bt.part].size() && S.routed_bal_skip[bt.part][j]) return true;
+                    return false;
+                };
                 int i = 0;
                 while (i < bt.n) {
-                    while (i < bt.n && ((size_t) (bt.j0 + i) < S.routed_cpu_skip.size() &&
-                                        S.routed_cpu_skip[(size_t) (bt.j0 + i)]))
-                        ++i;
+                    while (i < bt.n && skip_j(i)) ++i;
                     const int i0 = i;
-                    while (i < bt.n && !((size_t) (bt.j0 + i) < S.routed_cpu_skip.size() &&
-                                         S.routed_cpu_skip[(size_t) (bt.j0 + i)]))
-                        ++i;
+                    while (i < bt.n && !skip_j(i)) ++i;
                     if (i > i0 && b[(size_t) (v0 + i)] > b[(size_t) (v0 + i0)]) {
-                        if (!run_set(d, c, l, rbase, v0, c.ring_stride, c.bounds, b.data(), v0 + i0, v0 + i, T, err))
+                        if (!run_set(d, c, bl, rbase, v0, c.ring_stride, c.bounds, b.data(), v0 + i0, v0 + i, T, err))
                             return false;
                     }
                 }
@@ -29447,6 +29537,12 @@ struct Model::Impl {
             lm_layers.store((int) li + 1, std::memory_order_release);
         }
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
+        if ((size_t) di < read_diag_devs.size()) {
+            read_diag_devs[(size_t) di].dev_id = d.id;
+            read_diag_devs[(size_t) di].copied += (int64_t) S.copied;
+            read_diag_devs[(size_t) di].skipped += (int64_t) S.skipped;
+            read_diag_devs[(size_t) di].stream_mb += (c.stream_bytes - stream_start) / 1e6;
+        }
         return true;
     }
     bool run_dev_chunks(int di, const Run& run, std::string& err) {
@@ -29552,10 +29648,30 @@ struct Model::Impl {
             const char* v = ds4_env("DS4_SPEC_HEAD");
             return v == nullptr || std::atoi(v) != 0;
         }();
+        bool any_bal = false;
+        if (!c.flow && tp_miss_balance_env()) {
+            for (int il = 0; il < g.nl && !any_bal; ++il) {
+                const Layer& L0 = L[(size_t) il];
+                int fm = 0, sm = 1;
+                double bf = 0, bs = 0;
+                if (!tp_miss_balance_pair(L0, fm, sm, bf, bs)) continue;
+                for (int m = 0; m < L0.nm; ++m)
+                    if (member(L0, m).dev == di) {
+                        any_bal = true;
+                        static std::atomic<uint64_t> bal_said{0};
+                        if (m == fm && !(bal_said.fetch_or(1ull << (L0.grp & 63)) & (1ull << (L0.grp & 63))))
+                            std::fprintf(stderr, "ds4: DS4_TP_MISS_BALANCE=1 active on group %d (CUDA%d %.1f GB/s helps "
+                                                 "CUDA%d %.1f GB/s)\n",
+                                         L0.grp, devs[(size_t) member(L0, fm).dev].id, bf / 1e9,
+                                         devs[(size_t) member(L0, sm).dev].id, bs / 1e9);
+                        break;
+                    }
+            }
+        }
         for (int k = 0; k < nk && !c.flow; ++k) {
             const bool few = run.T[(size_t) k] <= sur;
-            S.skip_k[(size_t) k] = shallow || few;
-            S.spec_k[(size_t) k] = spec_head && shallow && !few && c.stage == nullptr;
+            S.skip_k[(size_t) k] = any_bal || shallow || few;
+            S.spec_k[(size_t) k] = !any_bal && spec_head && shallow && !few && c.stage == nullptr;
             if (S.spec_k[(size_t) k] && !c.spec_said) {
                 c.spec_said = true;
                 std::fprintf(stderr, "ds4: CUDA%d prompt copies: a layer's first %d experts go out before its routing "
@@ -29567,11 +29683,18 @@ struct Model::Impl {
             for (int il = 0; il < g.nl; ++il) {
                 if (!run.runs(k, il) || run.kv_only(k, il) || away(il)) continue;   // (the skip; the pool)
                 const Layer& L0 = L[(size_t) il];
-                bool here = false;
-                for (int m = 0; m < L0.nm; ++m) here = here || member(L0, m).dev == di;
-                if (!here) continue;
+                int my_mi = -1;
+                for (int m = 0; m < L0.nm; ++m)
+                    if (member(L0, m).dev == di) my_mi = m;
+                if (my_mi < 0) continue;
                 for (int j0 = L0.yc_n; j0 < (int) L0.host_list.size(); j0 += B)
-                    S.b.push_back({k, il, j0, std::min(B, (int) L0.host_list.size() - j0)});
+                    S.b.push_back({k, il, j0, std::min(B, (int) L0.host_list.size() - j0), my_mi});
+                int fm = 0, sm = 1;
+                double bf = 0, bs = 0;
+                if (any_bal && tp_miss_balance_pair(L0, fm, sm, bf, bs) && my_mi == fm) {
+                    for (int j0 = L0.yc_n; j0 < (int) L0.host_list.size(); j0 += B)
+                        S.b.push_back({k, il, j0, std::min(B, (int) L0.host_list.size() - j0), sm});
+                }
             }
         if (ra_picked() && file_experts) S.ra_pick.assign(S.b.size(), {});   // (before read_ahead's thread starts)
         if (!S.b.empty() && c.ring == nullptr) {
@@ -30300,6 +30423,12 @@ struct Model::Impl {
                 if (e) cudaEventDestroy(e);
         }
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
+        if ((size_t) di < read_diag_devs.size()) {
+            read_diag_devs[(size_t) di].dev_id = d.id;
+            read_diag_devs[(size_t) di].copied += (int64_t) S.copied;
+            read_diag_devs[(size_t) di].skipped += (int64_t) S.skipped;
+            read_diag_devs[(size_t) di].stream_mb += (c.stream_bytes - stream_start) / 1e6;
+        }
         if (!c.flow && S.copied + S.skipped + S.pooled > 0 && std::getenv("DS4_FLOW_STATS") != nullptr)
             std::fprintf(stderr, "ds4 prompt batches, CUDA%d: %zu experts copied, %zu unpicked experts skipped, %zu out "
                                  "of the helper's pool%s\n",
@@ -30639,6 +30768,8 @@ struct Model::Impl {
     // does, the last min(logits_rows, n) of them: the head projects rows it otherwise skips, the hidden states are
     // the same
     bool feed_windows(const int* tokens, int n, int logits_rows, std::string& err) {
+        ++read_diag_runs;
+        ++read_diag_win_runs;
         logits_all = false;
         const bool every = logits_rows > kWin;
         std::vector<float> acc, row;
@@ -33053,6 +33184,8 @@ struct Model::Impl {
             return false;
         }
         if (n < 1) return true;
+        ++read_diag_runs;
+        ++read_diag_chunk_runs;
         if (pos + n > o.max_context) {
             err = "the context is full";
             return false;
@@ -34367,6 +34500,9 @@ struct Model::Impl {
     // fill - disarms graphs for the run with one line on stderr, and the window runs as it always did.  The same
     // kernels in the same order with the same values: the outputs are the eager path's, bit for bit.
     bool graphs_step = false;   // (MAYA_DS4_GRAPHS: this window is a decode step's - step() / verify() - not a prompt's)
+    int read_diag_runs = 0, read_diag_win_runs = 0, read_diag_chunk_runs = 0;
+    std::atomic<int64_t> read_diag_rows[5]{};
+    std::vector<Model::ReadDevDiag> read_diag_devs;
 #if !defined(MAYA_USE_HIP)
     // (the tensor-parallel form: every member's thread captures its own device's stream - the members' graphs
     //  independent, their hand-offs and all-reduces flag spins the kernels resolve at execution, host-mapped
@@ -38833,6 +38969,34 @@ unsigned Model::graphs_windows() const {
 #else
     return 0;
 #endif
+}
+Model::GraphDiag Model::graph_diag() const {
+    GraphDiag gd;
+#if !defined(MAYA_USE_HIP)
+    gd.on = p_->graphs_on;
+    gd.armed = p_->graphs_on && p_->graphs_armed;
+    gd.launched = p_->graphs_launched;
+    gd.recaps = p_->graphs_recaps;
+    gd.capfails = p_->graphs_capfails;
+#endif
+    return gd;
+}
+void Model::reset_read_diag() {
+    p_->read_diag_runs = 0;
+    p_->read_diag_win_runs = 0;
+    p_->read_diag_chunk_runs = 0;
+    for (int i = 0; i < 5; ++i) p_->read_diag_rows[i].store(0, std::memory_order_relaxed);
+    p_->read_diag_devs.assign(p_->devs.size(), {});
+    for (size_t i = 0; i < p_->devs.size(); ++i) p_->read_diag_devs[i].dev_id = p_->devs[i].id;
+}
+Model::ReadDiag Model::read_diag() const {
+    ReadDiag rd;
+    rd.runs = p_->read_diag_runs;
+    rd.win_runs = p_->read_diag_win_runs;
+    rd.chunk_runs = p_->read_diag_chunk_runs;
+    for (int i = 0; i < 5; ++i) rd.row_hist[i] = p_->read_diag_rows[i].load(std::memory_order_relaxed);
+    rd.devs = p_->read_diag_devs;
+    return rd;
 }
 void Model::save_profile() const { p_->save_profile(); }
 const Stats& Model::stats() const { return p_->st; }

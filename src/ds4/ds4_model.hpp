@@ -428,6 +428,33 @@ public:
     /// IDENTICAL for two eager runs).
     unsigned graphs_windows() const;
 
+    /// (MAYA_DS4_GRAPHS) graph state snapshot for per-request telemetry (zeros on HIP).
+    struct GraphDiag {
+        bool on = false;
+        bool armed = false;
+        unsigned launched = 0;
+        int recaps = 0;
+        int capfails = 0;
+    };
+    GraphDiag graph_diag() const;
+
+    /// Per-request prompt-read telemetry (streamed experts, bytes, row histogram, path runs).
+    struct ReadDevDiag {
+        int dev_id = 0;
+        int64_t copied = 0;
+        int64_t skipped = 0;
+        double stream_mb = 0.0;
+    };
+    struct ReadDiag {
+        int runs = 0;
+        int win_runs = 0;
+        int chunk_runs = 0;
+        int64_t row_hist[5] = {};   // streamed experts picked by 1, 2-3, 4-7, 8-15, 16+ rows
+        std::vector<ReadDevDiag> devs;
+    };
+    void reset_read_diag();
+    ReadDiag read_diag() const;
+
     /// The vision tower: the token every position of an image's span carries (-1: no tower).
     int image_token() const;
     /// An image's pixels (RGB rows, width x height, both multiples of the patch size: the server's resize) -> the
