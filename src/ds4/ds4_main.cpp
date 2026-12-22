@@ -622,7 +622,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         if (ks > 0) {
             const std::vector<int> sw(lk->sym_buf.begin(), lk->sym_buf.begin() + ks);
             int acc = 0, next = -1;
-            if (!m.verify(tok, sw, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, false))
+            if (!m.verify(tok, sw, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, nullptr, 0, false))
                 return false;
             lk->sym->observe_round(ks, acc);
             if (round_log().on()) round_log().note(m.pos() - (long long) (acc + 1), true, ks, ks, acc, {});
@@ -664,7 +664,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             const int t = lk->policy.choose(lk->t_mtp, k, match).t;
             const std::vector<int> lw(lk->buf.begin(), lk->buf.begin() + (t - 1));
             int acc = 0, next = -1;
-            if (!m.verify(tok, lw, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, false)) return false;
+            if (!m.verify(tok, lw, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, nullptr, 0, false)) return false;
             if (rl.on()) rl.note(pos0, true, t - 1, t - 1, acc, {});
             counter += (unsigned long long) acc + 1;
             for (int i = 0; i < acc; ++i) out.push_back(lw[(size_t) i]);
@@ -734,7 +734,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             int32_t ext_buf[16];
             int ext_match = 0;
             const int max_ext = std::min(std::min(room, m.verify_max()) - 1 - keep, 4);
-            const int ek = lk->sfx.propose_after(drafts.data(), keep, max_ext, ext_buf, ext_match);
+            const int ek = lk->sfx().propose_after(drafts.data(), keep, max_ext, ext_buf, ext_match);
             if (ek > 0 && ext_match >= 4) {
                 drafts.resize((size_t) keep);
                 for (int i = 0; i < ek; ++i) drafts.push_back(ext_buf[i]);
@@ -789,7 +789,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         if (pk.lookup && pk.t > 1) {
             const std::vector<int> drafts(lk->buf.begin(), lk->buf.begin() + (pk.t - 1));
             int acc = 0, next = -1;
-            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, false))
+            if (!m.verify(tok, drafts, temperature, top_p, top_k, min_p, seed, counter, acc, next, err, nullptr, 0, false))
                 return false;
             if (rl.on()) rl.note(pos0, true, k, (int) drafts.size(), acc, {});
             counter += (unsigned long long) acc + 1;

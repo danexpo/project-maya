@@ -4345,23 +4345,14 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
         m = x3::Mat{};
-<<<<<<< HEAD
-        m.fmt = req ? gg::kFmtGG : is_q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
-        m.gg_type = req ? rq : lb > 0 ? lb : 0;
-=======
-        m.fmt = req || q6r ? gg::kFmtGG : q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
+        m.fmt = req || q6r ? gg::kFmtGG : is_q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
         m.gg_type = req ? rq : q6r ? gg::iq::kQ6_KR : lb > 0 ? lb : 0;
->>>>>>> f6a1924b (ds4: Volta SM70 occupancy bounds, DS4_IQ_DN_RW=4, and opt-in Q6_KR repack)
         m.raw = dp;
         m.k = k;
         m.n = n;
         m.ld = req ? (int) ((size_t) gg::iq::block_bytes(rq) * (size_t) (k / 256))
-<<<<<<< HEAD
-                   : is_q8 || lb > 0 ? (int) bytes_out((size_t) k) : k;
-=======
                    : q6r ? (int) ((size_t) (k / 256) * 288)
-                   : q8 || lb > 0 ? (int) bytes_of((size_t) k) : k;
->>>>>>> f6a1924b (ds4: Volta SM70 occupancy bounds, DS4_IQ_DN_RW=4, and opt-in Q6_KR repack)
+                   : is_q8 || lb > 0 ? (int) bytes_out((size_t) k) : k;
         return true;
     }
     // (MAYA_DS4_DENSE_REQ) the ggml type a dense matrix `pre` is re-quantized to, -1: kept as it is
@@ -11193,7 +11184,7 @@ struct Model::Impl {
                 }
             CK(cudaEventRecord(r.ready[(size_t) gb], cp));
             CK(cudaStreamWaitEvent(s, r.ready[(size_t) gb], 0));
-            if (!run_set(dc, cc, l, slot, i, r.stride, cc.bounds, bh.data(), i, i + gn, T, err, s, rs_max_rows)) {
+            if (!run_set(dc, cc, l, slot, i, r.stride, cc.bounds, bh.data(), i, i + gn, T, err, nullptr, s, rs_max_rows)) {
                 cudaSetDevice(back);
                 return false;
             }

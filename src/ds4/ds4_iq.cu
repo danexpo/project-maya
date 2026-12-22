@@ -2507,7 +2507,7 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
     if constexpr (kPersist<T, 0>)
         if (persist_plain<T>()) {
             if constexpr (T == kIQ1_S && NE >= 1 && NE <= 8 && kDnRW == 2) {
-                if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
+                if (dn_pair_mode() >= 2 && dn_pair_shape_ok(grid.x, a.n_ff)) {
                     constexpr auto KP = down_kernel<T, NE, 1, false, 4, true, true>;
                     pdl_launch(KP, persist_blocks<KP>((long long) (grid.x / 2) * grid.y), kThreads, 0, s, a,
                                (int) grid.y);
