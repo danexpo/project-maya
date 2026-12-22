@@ -108,12 +108,22 @@ int main() {
         CHECK(corrupt && bad.empty(), "rejected read marks corrupt and leaves buffer empty");
     }
 
-    // 4. Wrong slot_id on scan must refuse & clean up
+    // 4. Wrong slot_id on scan must skip & preserve foreign model files, while corrupt metadata is removed
     {
         size_t ref2 = 0;
         auto f2 = prefix_disk_scan(tmp, "other-model-id", 524288, 7.0, ref2);
-        CHECK(f2.empty() && ref2 == 1, "mismatched slot_id refused and removed");
-        CHECK(!fs::exists(bin_path) && !fs::exists(prefix_meta_of(bin_path)), "refused files removed");
+        CHECK(f2.empty() && ref2 == 0, "mismatched slot_id skipped without refusal");
+        CHECK(fs::exists(bin_path) && fs::exists(prefix_meta_of(bin_path)), "foreign model files preserved");
+        prefix_disk_remove(bin_path);
+        CHECK(!fs::exists(bin_path) && !fs::exists(prefix_meta_of(bin_path)), "prefix_disk_remove cleans pair");
+
+        std::ofstream(tmp / "prefix-888-1-1.bin") << "bad";
+        std::ofstream(tmp / "prefix-888-1-1.pmeta") << "corrupt";
+        size_t ref_bad = 0;
+        auto fbad = prefix_disk_scan(tmp, sid, 524288, 7.0, ref_bad);
+        CHECK(fbad.empty() && ref_bad == 1, "corrupt metadata refused and removed");
+        CHECK(!fs::exists(tmp / "prefix-888-1-1.bin") && !fs::exists(tmp / "prefix-888-1-1.pmeta"),
+              "corrupt files removed");
     }
 
     // 5. H4 & M8: Unrelated prefix-* files untouched; active .tmp / orphan respected during grace period;
