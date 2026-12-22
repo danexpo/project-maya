@@ -8365,10 +8365,11 @@ struct Model::Impl {
                     if (ok) tp_ok[(size_t) m] = 1;
             }
         }
+        if (tp_miss_balance_env())
+            for (Dev& dv : devs) (void) link_h2d(dv);   // populate link_bw for all devices before sizing rings
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             cudaSetDevice(d.id);
-            if (tp_miss_balance_env()) (void) link_h2d(d);   // populate link_bw before concurrent run_dev threads
             const size_t s0 = d.scratch;   // (this device's chunk buffers: d.prompt, not d.scratch)
             chunks[di] = std::make_unique<Chunk>();
             Chunk& c = *chunks[di];
@@ -8386,8 +8387,12 @@ struct Model::Impl {
                         has_eg = has_eg || l.eg >= 0;
                         has_first = has_first || l.il == 0;
                         stride = std::max(stride, align256(unit(member(l, m))));
-                        if (tp_miss_balance_env() && l.nm == 2)
-                            stride = std::max(stride, align256(unit(member(l, 1 - m))));
+                        if (tp_miss_balance_env() && l.nm == 2) {
+                            const int od = member(l, 1 - m).dev;
+                            auto it_me = link_bw.find(d.id), it_ot = link_bw.find(devs[(size_t) od].id);
+                            if (it_me != link_bw.end() && it_ot != link_bw.end() && it_me->second >= it_ot->second)
+                                stride = std::max(stride, align256(unit(member(l, 1 - m))));
+                        }
                         lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? borrow_on : ((l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ) && x3l && l.n_cls == 1));
                         x3 = x3 || l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ;
                     }
