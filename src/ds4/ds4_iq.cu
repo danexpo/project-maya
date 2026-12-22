@@ -1168,7 +1168,11 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 // Sequential sg/su decode prevents register overlap (0 B spill across NE=1..8); dedicated ne==1 fast path avoids
 // multi-entry loop/SMEM overhead for singleton picks (~75% of verify groups).
 template <int T, int NE>
+#if defined(MAYA_USE_HIP)
+__global__ void __launch_bounds__(kThreads) gate_up_q8_kernel(const Args a, int groups,
+#else
 __global__ void __launch_bounds__(kThreads, 4) gate_up_q8_kernel(const Args a, int groups,
+#endif
                                                                  int8_t* __restrict__ out_hq,
                                                                  float* __restrict__ out_hd) {
     pdl_wait();
@@ -1285,7 +1289,11 @@ __global__ void __launch_bounds__(kThreads, 4) gate_up_q8_kernel(const Args a, i
 }
 
 template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW, bool PS = false, bool PAIR = false>
+#if defined(MAYA_USE_HIP)
+__global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
+#else
 __global__ void __launch_bounds__(kThreads, (NE <= 6 && !PS && (T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S || T == kIQ1_S || T == kIQ3_XXS)) ? 4 : 1) down_kernel(const Args a, int groups) {
+#endif
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
 #endif

@@ -1979,6 +1979,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const char* v = ds4_env("DS4_BRANCH_MARK");
         return v != nullptr && std::atoi(v) != 0;
     }();
+    static const int64_t branch_mark_min = [] {
+        const char* v = ds4_env("DS4_BRANCH_MIN");
+        return v != nullptr ? std::max<int64_t>(512, std::atoll(v)) : 4096;
+    }();
     static const int64_t salvage_every = [] {
         const char* v = ds4_env("DS4_SALVAGE_EVERY");
         return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : 32768;
@@ -2336,12 +2340,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         }
         int64_t branch_mark_pos = -1;
-        if (branch_mark_on && !r.cold && m.marks_cap() > 0 && rc.branch_lcp >= from + (size_t) 2048) {
+        if (branch_mark_on && !r.cold && m.marks_cap() > 0 && rc.branch_lcp >= from + (size_t) branch_mark_min) {
             const int64_t bp = (int64_t) ((rc.branch_lcp / 512) * 512);
             bool pic_before = false;
             for (const Pic& q : pics)
                 if (q.start < bp) pic_before = true;
-            if (!pic_before && bp >= (int64_t) from + 2048 && bp < (int64_t) r.ids.size() - 1) {
+            if (!pic_before && bp >= (int64_t) from + branch_mark_min && bp < (int64_t) r.ids.size() - 1) {
                 asked.push_back(bp);
                 branch_mark_pos = bp;
             }
