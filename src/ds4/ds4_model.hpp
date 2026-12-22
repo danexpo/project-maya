@@ -437,6 +437,9 @@ public:
         int capfails = 0;
     };
     GraphDiag graph_diag() const;
+    /// True when the most recent single-slot decode window captured/recaptured a CUDA graph, fell back after a fill
+    /// error, or ran eager warmup before kGraphFirstPos while graphs were armed (false for replay hits and multi-slot).
+    bool last_step_captured_graph() const;
 
     /// Per-request prompt-read telemetry (streamed experts, bytes, row histogram, path runs).
     struct ReadDevDiag {
@@ -450,6 +453,8 @@ public:
         int win_runs = 0;
         int chunk_runs = 0;
         int64_t row_hist[5] = {};   // streamed experts picked by 1, 2-3, 4-7, 8-15, 16+ rows
+        int64_t rs_cpu_n = 0, rs_cpu_rows = 0;   // DS4_RS_CPU_ROWS: share experts offloaded to CPU (excluded from dev copied)
+        double rs_cpu_mb = 0.0;
         std::vector<ReadDevDiag> devs;
     };
     void reset_read_diag();

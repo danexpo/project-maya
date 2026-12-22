@@ -672,8 +672,9 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             offered = t - 1;
             accepted = acc;
             const double ms = now_ms() - t0 + lk->draft_ms;   // (as a round that drafted: the policy's costs stay alike)
-            if (dc != nullptr) dc->alone.observe_cost(t, ms);
-            lk->policy.observe(true, t, acc, match, ms);
+            const bool graph_out = m.last_step_captured_graph();
+            if (dc != nullptr && !graph_out) dc->alone.observe_cost(t, ms);
+            lk->policy.observe(true, t, acc, match, graph_out ? 0.0 : ms);
             ++lk->windows;
             ++lk->trusted;
             lk->offered += t - 1;
@@ -774,13 +775,14 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             out.push_back(next);
             offered = m.last_verify_was_tree() ? (m.last_verify_T() - 1) : keep;
             accepted = acc;
+            const bool graph_out = m.last_step_captured_graph();
             if (dc != nullptr) {   // (the round's time by its true rows; DSpark's drafts' verdicts when linear)
-                dc->alone.observe_cost(m.last_verify_T(), now_ms() - t0);
+                if (!graph_out) dc->alone.observe_cost(m.last_verify_T(), now_ms() - t0);
                 if (!from_lk && !sfx_extended && !m.last_verify_was_tree())
                     dc->alone.observe_drafts(conf.data(), keep, acc);
             }
             if (lk != nullptr) {
-                lk->policy.observe(from_lk, m.last_verify_T(), acc, match, now_ms() - t0);
+                lk->policy.observe(from_lk, m.last_verify_T(), acc, match, graph_out ? 0.0 : (now_ms() - t0));
                 if (from_lk) {
                     ++lk->windows;
                     lk->offered += keep;
@@ -819,8 +821,9 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     }
     if (!m.step(tok, true, err)) return false;
     out.push_back(m.sample(temperature, top_p, top_k, min_p, seed, counter++));
-    if (lk != nullptr) lk->policy.observe(false, 1, 0, match, now_ms() - t0);
-    if (dc != nullptr && drafter) dc->alone.observe_cost(1, now_ms() - t0);   // (drafted, none verified)
+    const bool graph_out = m.last_step_captured_graph();
+    if (lk != nullptr) lk->policy.observe(false, 1, 0, match, graph_out ? 0.0 : (now_ms() - t0));
+    if (dc != nullptr && drafter && !graph_out) dc->alone.observe_cost(1, now_ms() - t0);   // (drafted, none verified)
     return true;
 }
 
@@ -2023,9 +2026,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         if (devs_s.empty()) devs_s = "none";
         const size_t read_toks = P.done > P.from ? P.done - P.from : 0;
+        char rs_cpu_s[64] = "";
+        if (P.rd_acc.rs_cpu_n > 0)
+            std::snprintf(rs_cpu_s, sizeof rs_cpu_s, " rs_cpu=%lld:%lld:%.1f",
+                          (long long) P.rd_acc.rs_cpu_n, (long long) P.rd_acc.rs_cpu_rows,
+                          std::max(0.0, P.rd_acc.rs_cpu_mb));
         std::printf("NOTE read-stats rid=%lld path=%s runs=%d tokens=%zu pic_ms=%.1f read_ms=%.1f dev=%s "
                     "lent_back=%lld lent_back_ms=%.1f rows=%lld,%lld,%lld,%lld,%lld "
-                    "reuse=%s miss=%s first_diff=%zu best_match=%zu graphs=%d:%d:%u:%d:%d\n",
+                    "reuse=%s miss=%s first_diff=%zu best_match=%zu graphs=%d:%d:%u:%d:%d%s\n",
                     rid, path, d_runs, read_toks, P.pic_ms, read_ms, devs_s.c_str(),
                     (long long) std::max<int64_t>(0, P.lent_back_acc), std::max(0.0, P.lent_back_ms_acc),
                     (long long) std::max<int64_t>(0, P.rd_acc.row_hist[0]),
@@ -2034,7 +2042,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     (long long) std::max<int64_t>(0, P.rd_acc.row_hist[3]),
                     (long long) std::max<int64_t>(0, P.rd_acc.row_hist[4]),
                     P.rc_from, P.rc_miss, P.rc_first_diff, P.rc_best_match,
-                    gd.on ? 1 : 0, gd.armed ? 1 : 0, gd.launched, gd.recaps, gd.capfails);
+                    gd.on ? 1 : 0, gd.armed ? 1 : 0, gd.launched, gd.recaps, gd.capfails, rs_cpu_s);
     };
     // MAYA_DS4_RESTORE_TAIL_AUTO (1): the tail point is left out where its cost is measured higher than reading its
     // tokens again; 0: kept on every read that reaches it, as before
@@ -2428,6 +2436,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             P.rd_acc.runs += std::max(0, rd1.runs - rd_piece0.runs);
             P.rd_acc.win_runs += std::max(0, rd1.win_runs - rd_piece0.win_runs);
             P.rd_acc.chunk_runs += std::max(0, rd1.chunk_runs - rd_piece0.chunk_runs);
+            P.rd_acc.rs_cpu_n += std::max<int64_t>(0, rd1.rs_cpu_n - rd_piece0.rs_cpu_n);
+            P.rd_acc.rs_cpu_rows += std::max<int64_t>(0, rd1.rs_cpu_rows - rd_piece0.rs_cpu_rows);
+            P.rd_acc.rs_cpu_mb += std::max(0.0, rd1.rs_cpu_mb - rd_piece0.rs_cpu_mb);
             for (int bi = 0; bi < 5; ++bi)
                 P.rd_acc.row_hist[bi] += std::max<int64_t>(0, rd1.row_hist[bi] - rd_piece0.row_hist[bi]);
             if (P.rd_acc.devs.size() < rd1.devs.size()) P.rd_acc.devs.resize(rd1.devs.size());
@@ -3689,7 +3700,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             next_tok(a);
                         }
                 }
-                if (sp != nullptr && stepped) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
+                if (sp != nullptr && stepped && !m.last_step_captured_graph()) {   // (DS4_DRAFT_COST: the step's time by its rows in all)
                     int rows_all = 0;
                     for (const std::vector<int>& d : drafts) rows_all += 1 + (int) d.size();
                     sp->observe_cost(rows_all, now_ms() - t_step);

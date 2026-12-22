@@ -1173,8 +1173,8 @@ struct Chunk {
     int sh_k = -1, sh_il = -1, sh_v0 = 0, sh_T = 0;
     std::vector<int> sh_list;
     std::vector<char> sh_took;
-    bool sh_job = false;
-    uint64_t sh_seq = 0;    // (the other GPU's worker's number for the layer's job)
+    bool sh_job = false, sh_gpu_job = false, sh_cpu_job = false;
+    uint64_t sh_seq = 0, sh_cpu_seq = 0;    // (the other GPU's / CPU singleton worker's number for the layer's job)
     double sh_tr[8] = {};   // (DS4_READ_ASSIST_TRACE) the layer's host times: start, routed, share out, own queued, ...
 };
 
@@ -2045,6 +2045,7 @@ struct Model::Impl {
     int head_defer_rows = 0;
     unsigned head_greedy_seq = 0;
     bool rc_prefill_warm = false;
+    bool last_step_graphed_cap = false;   // true when the last forward() captured/recaptured a CUDA graph or fell back after fill error
     int d_dev = 0;                    // the drafter's first block's device
     std::vector<int> draft_dev;       // DS4_DRAFT_DEV: each block's member of the drafter's group (draft_devs; empty: the lead)
     std::vector<int> draft_vram;      // DS4_DRAFT_VRAM: each block's VRAM experts at most (draft_caps; empty: all)
@@ -10866,6 +10867,7 @@ struct Model::Impl {
     float* rs_chk = nullptr;   // (DS4_READ_ASSIST_CHECK) the same share's sum computed on the working GPU
     double rs_chk_max = 0, rs_chk_rel = 0;   // a run's largest difference between the two, absolute and over the sum's
     int rs_min = 128, rs_max_rows = 1024;   // the shortest prompt it shares; a set's rows at most (its MMQ scratch)
+    int rs_cpu_rows = 0, rs_cpu_cap = 64;   // DS4_RS_CPU_ROWS / DS4_RS_CPU_CAP: offload <=N-row share experts to CPU pool
     std::vector<RsDev> rs_dev;
     float *rs_x = nullptr, *rs_rw = nullptr, *rs_part = nullptr;   // pinned: a chunk's x, its routes, the share's sum
     int* rs_ids = nullptr;
@@ -10873,9 +10875,13 @@ struct Model::Impl {
     double rs_frac[2] = {0.5, 0.5};   // by the working GPU: the share of the experts it deals the other one
     struct RsStat {
         uint64_t layers = 0, n = 0, rows = 0, kept = 0, early = 0, big = 0, chk = 0, chk_same = 0;
-        double bytes = 0, job_ms = 0, wait_ms = 0;
+        uint64_t cpu_n = 0, cpu_rows = 0;
+        double bytes = 0, job_ms = 0, wait_ms = 0, cpu_bytes = 0, cpu_ms = 0;
     };
     RsStat rs_st[2];   // a run's, by the working GPU
+    std::vector<float> rs_cpu_out;                      // private CPU singleton outputs [tot_rows * dim]
+    std::vector<std::pair<int, float>> rs_cpu_meta;     // (tok, route_weight) per row in rs_cpu_out
+    double rs_cpu_last_ms = 0.0;
     // (DS4_READ_ASSIST_TRACE=1, debug) per layer: its host times from its start - routed, the share out, its own experts
     // queued, the share's sum done, its own GPU work done, the sum queued (ms); the layer
     bool rs_trace = false;
@@ -10895,6 +10901,7 @@ struct Model::Impl {
         std::string err;
     };
     std::unique_ptr<RsWorker> rs_wk[2];
+    std::unique_ptr<RsWorker> rs_cpu_wk;
     void rs_loop(RsWorker& w) {
         for (;;) {
             std::function<bool(std::string&)> j;
@@ -10924,6 +10931,16 @@ struct Model::Impl {
         for (int di = 0; di < 2; ++di) {
             if (!rs_wk[di]) continue;
             RsWorker& w = *rs_wk[di];
+            while (w.done.load(std::memory_order_acquire) != w.posted.load(std::memory_order_acquire)) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    mark_drain_broken();
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+        if (rs_cpu_wk) {
+            RsWorker& w = *rs_cpu_wk;
             while (w.done.load(std::memory_order_acquire) != w.posted.load(std::memory_order_acquire)) {
                 if (std::chrono::steady_clock::now() >= deadline) {
                     mark_drain_broken();
@@ -10976,17 +10993,39 @@ struct Model::Impl {
         w.cv.notify_one();
         return seq;
     }
+    void rs_cpu_idle() {
+        if (!rs_cpu_wk) return;
+        RsWorker& w = *rs_cpu_wk;
+        while (w.done.load(std::memory_order_acquire) != w.posted.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    uint64_t rs_cpu_post(std::function<bool(std::string&)> j) {
+        RsWorker& w = *rs_cpu_wk;
+        rs_cpu_idle();
+        uint64_t seq;
+        {
+            std::lock_guard<std::mutex> lk(w.mu);
+            seq = w.posted.load(std::memory_order_relaxed) + 1;
+            w.job = std::move(j);
+            w.job_seq = seq;
+            w.posted.store(seq, std::memory_order_release);
+        }
+        w.cv.notify_one();
+        return seq;
+    }
     void rs_stop() {
-        for (auto& w : rs_wk)
-            if (w) {
-                {
-                    std::lock_guard<std::mutex> lk(w->mu);
-                    w->quit = true;
-                }
-                w->cv.notify_all();
-                if (w->th.joinable()) w->th.join();
-                w.reset();
+        auto stop_one = [](std::unique_ptr<RsWorker>& w) {
+            if (!w) return;
+            {
+                std::lock_guard<std::mutex> lk(w->mu);
+                w->quit = true;
             }
+            w->cv.notify_all();
+            if (w->th.joinable()) w->th.join();
+            w.reset();
+        };
+        for (auto& w : rs_wk) stop_one(w);
+        stop_one(rs_cpu_wk);
     }
 
     // expert e of l in pinned RAM, where the flow DMAs it from (false: it stays the working GPU's)
@@ -11065,6 +11104,13 @@ struct Model::Impl {
             if (rs_fixed) rs_frac[0] = rs_frac[1] = std::max(0.0, std::min(0.95, std::atof(f)));
         }
         if (const char* t = ds4_env("DS4_READ_ASSIST_TEST_FAIL")) rs_fail_at = std::atoi(t);
+        if (const char* cr = ds4_env("DS4_RS_CPU_ROWS"))
+            rs_cpu_rows = std::max(0, std::min(gg::kMxCpuMaxN, std::atoi(cr)));
+        if (const char* cc = ds4_env("DS4_RS_CPU_CAP")) {
+            char* endp = nullptr;
+            const long v = std::strtol(cc, &endp, 10);
+            if (endp != cc && *endp == '\0' && v >= 0) rs_cpu_cap = (int) std::min<long>(v, 4096);
+        }
         size_t stride = 0;
         int n_exp = 0;
         if (why.empty()) {
@@ -11116,6 +11162,10 @@ struct Model::Impl {
             rs_wk[di] = std::make_unique<RsWorker>();
             rs_wk[di]->th = std::thread([this, di] { rs_loop(*rs_wk[di]); });
         }
+        if (rs_cpu_rows > 0) {
+            rs_cpu_wk = std::make_unique<RsWorker>();
+            rs_cpu_wk->th = std::thread([this] { rs_loop(*rs_cpu_wk); });
+        }
         // (each thread's MMQ scratch for its stream at the largest set, and the light kernels' - grown later, a free
         //  would wait for the whole device)
         for (int di = 0; di < 2; ++di) {
@@ -11165,14 +11215,31 @@ struct Model::Impl {
         char fs[48];
         if (rs_fixed) std::snprintf(fs, sizeof fs, "%.2f (fixed)", rs_frac[0]);
         else std::snprintf(fs, sizeof fs, "learned from %.2f", rs_frac[0]);
+        char cs[128] = "";
+        if (rs_cpu_rows > 0) {
+            int elig = 0, total_l = 0;
+            gg::IqCpu tmp_fm{};
+            for (const Layer& l : L) {
+                if (l.mtp) continue;
+                ++total_l;
+                if (rs_cpu_layer_ok(l, tmp_fm)) ++elig;
+            }
+            if (elig > 0)
+                std::snprintf(cs, sizeof cs, ", CPU offload <=%d rows (%d/%d layers, cap %d, DS4_RS_CPU_ROWS)",
+                              rs_cpu_rows, elig, total_l, rs_cpu_cap);
+            else
+                std::snprintf(cs, sizeof cs, ", CPU offload off (%s)",
+                              rs_check ? "DS4_READ_ASSIST_CHECK=1"
+                                       : (NH != 1 ? "multi-NUMA" : "no eligible IQ layers"));
+        }
         std::fprintf(stderr,
                      "ds4: read share armed (DS4_READ_ASSIST): one-chunk prompts of %d tokens or more - the waiting GPU "
                      "computes a share of each layer's streamed experts over its own link: a ring of %d slots (%.0f MB) "
-                     "on each GPU, sets of up to %d rows, %.0f MB pinned, the share %s; VRAM taken before the experts' "
+                     "on each GPU, sets of up to %d rows, %.0f MB pinned, the share %s%s; VRAM taken before the experts' "
                      "placement: CUDA%d %.0f MB, CUDA%d %.0f MB\n",
                      rs_min, rs_dev[0].slots, (double) rs_dev[0].slots * rs_dev[0].stride / 1e6, rs_max_rows,
-                     (double) rs_rows * (2 * g.dim + 2 * kPicks) * 4 / 1e6, fs, devs[0].id, rs_took[0] / 1e6, devs[1].id,
-                     rs_took[1] / 1e6);
+                     (double) rs_rows * (2 * g.dim + 2 * kPicks) * 4 / 1e6, fs, cs, devs[0].id, rs_took[0] / 1e6,
+                     devs[1].id, rs_took[1] / 1e6);
     }
     // the pinned rows for chunks of up to T tokens (allocated at load for the whole chunk: pinning
     // mid-run while GPUs are busy can stall hardware queues for seconds)
@@ -11200,13 +11267,14 @@ struct Model::Impl {
         for (auto& cp : chunks)
             if (cp) {
                 cp->sh_k = cp->sh_il = -1;
-                cp->sh_job = false;
+                cp->sh_job = cp->sh_gpu_job = cp->sh_cpu_job = false;
                 cp->sh_list.clear();
             }
         // (a part of a prompt of several chunks - with the read split, or pieces - not: never tested together)
         if (!rs_on || lm || multi || nk != 1 || T < rs_min) return;
         if (T > chunks[0]->C || T > chunks[1]->C || (size_t) T > rs_rows) return;
         for (int di = 0; di < 2; ++di) rs_idle(di);   // (a run that failed may have left a job: it ends first)
+        rs_cpu_idle();
         for (size_t di = 0; di < rs_dev.size(); ++di) {
             cudaSetDevice(devs[di].id);
             for (cudaStream_t q : {rs_dev[di].s, rs_dev[di].cp, rs_dev[di].d2h}) (void) cudaStreamSynchronize(q);
@@ -11320,46 +11388,157 @@ struct Model::Impl {
         cudaGetLastError();
         return ok;
     }
+    bool rs_cpu_layer_ok(const Layer& l, gg::IqCpu& fm) const {
+        if (rs_cpu_rows <= 0 || rs_check || !rs_cpu_wk || pools.empty() || NH != 1 || l.nm != 1 || l.n_cls > 1 ||
+            l.lay.fmt != gg::kFmtMXFP4)
+            return false;
+        const int tg = gg::expert_type(l.lay, 0), tu = gg::expert_type(l.lay, 1), td = gg::expert_type(l.lay, 2);
+        if (tg != tu || tg == gg::kTypeMXFP4 || td == gg::kTypeMXFP4) return false;
+        std::string ferr;
+        return gg::iq_cpu_fmt(tg, td, g.dim, g.ff, fm, ferr) && fm.act_bytes <= (size_t) g.dim * 4 &&
+               fm.h_bytes <= (size_t) g.dim * 4;
+    }
     // (the working GPU's thread, the layer's bounds b on the host) the picked experts of the other GPU's share onto it
     bool rs_launch(Layer& L0, int T, const std::vector<int>& b, std::string& err) {
         Chunk& cw = *chunks[(size_t) L0.dev];
-        cw.sh_job = false;
+        cw.sh_job = cw.sh_gpu_job = cw.sh_cpu_job = false;
         const int wdi = L0.dev, hdi = 1 - wdi;
         RsDev& rw = rs_dev[(size_t) wdi];
-        RsDev& r = rs_dev[(size_t) hdi];
-        Dev& dh = devs[(size_t) hdi];
         Chunk& ch = *chunks[(size_t) hdi];
         const Layer& l = L0;
         const int E = g.dim;
+        gg::IqCpu cpu_fm{};
+        const bool cpu_ok = rs_cpu_layer_ok(l, cpu_fm);
+        struct CpuExp {
+            int e;
+            int rows;
+            std::array<const uint8_t*, 3> src;
+        };
         std::vector<int> je, bh(1, 0);
         std::vector<std::array<const uint8_t*, 3>> src;
+        std::vector<CpuExp> je_cpu;
+        uint64_t cpu_rows_est = 0;
         cw.sh_took.assign((size_t) l.n_exp, 0);
         RsStat& st_ = rs_st[(size_t) wdi];
         ++st_.layers;
         for (int e : cw.sh_list) {
-            const int v = L0.vs_pin[e], n = b[(size_t) v + 1] - b[(size_t) v];
+            const int v = L0.vs_pin[e], nr = b[(size_t) v + 1] - b[(size_t) v];
             std::array<const uint8_t*, 3> p{};
-            if (n <= 0) continue;
+            if (nr <= 0) continue;
             if (!rs_src(l, e, p.data())) {   // (none taken then: the working GPU's stream needs the share whole or none)
                 ++st_.kept;
                 je.clear();
+                je_cpu.clear();
                 break;
             }
-            je.push_back(e);
-            st_.big += n > rs_max_rows;
-            bh.push_back(bh.back() + n);
-            src.push_back(p);
+            if (cpu_ok && nr <= rs_cpu_rows && (rs_cpu_cap <= 0 || (int) je_cpu.size() < rs_cpu_cap)) {
+                je_cpu.push_back(CpuExp{e, nr, p});
+                cpu_rows_est += (uint64_t) nr;
+            } else {
+                je.push_back(e);
+                st_.big += nr > rs_max_rows;
+                bh.push_back(bh.back() + nr);
+                src.push_back(p);
+            }
         }
-        const int n = (int) je.size();
+        const int n = (int) je.size(), n_cpu = (int) je_cpu.size();
         CK(cudaEventSynchronize(rw.ev_xd));   // (x on the host: the next layer's copy may overwrite it then)
-        if (n == 0 || T > ch.C || n + 2 > 2048) return true;
+        if (n == 0 && n_cpu == 0) return true;
+        if (n > 0 && (T > ch.C || n + 2 > 2048)) return true;
         const Layer* lp = &l;
         Chunk* chp = &ch;
         const int hid = devs[(size_t) hdi].id;
-        cw.sh_seq = rs_post(hdi, [this, hdi, chp, T, lp, je, bh, src, hid](std::string& e) {
-            return rs_job(hdi, *chp, T, *lp, je, bh, src, rs_part, hid, e);
-        });
-        if (rs_check && !rs_check_job(wdi, T, l, je, bh, src, err)) return false;
+        if (n > 0) {
+            cw.sh_seq = rs_post(hdi, [this, hdi, chp, T, lp, je, bh, src, hid](std::string& e) {
+                return rs_job(hdi, *chp, T, *lp, je, bh, src, rs_part, hid, e);
+            });
+            cw.sh_gpu_job = true;
+            if (rs_check && !rs_check_job(wdi, T, l, je, bh, src, err)) return false;
+        }
+        if (n_cpu > 0) {
+            for (const CpuExp& ce : je_cpu) cw.sh_took[(size_t) ce.e] = 1;
+            const int k_exp = l.k_exp, n_exp = l.n_exp, FF = g.ff;
+            const float lim = g.lim;
+            cw.sh_cpu_seq = rs_cpu_post([this, T, E, FF, k_exp, n_exp, lim, cpu_fm, je_cpu = std::move(je_cpu)](std::string& e) {
+                const double t0 = now_ms();
+                const int ne = (int) je_cpu.size();
+                std::vector<int> e_to_ci((size_t) n_exp, -1);
+                for (int ci = 0; ci < ne; ++ci) e_to_ci[(size_t) je_cpu[(size_t) ci].e] = ci;
+                std::vector<std::vector<std::pair<int, float>>> ent_rows((size_t) ne);
+                for (int ci = 0; ci < ne; ++ci) ent_rows[(size_t) ci].reserve((size_t) je_cpu[(size_t) ci].rows);
+                for (int t = 0; t < T; ++t) {
+                    const int* r_id = rs_ids + (size_t) t * kPicks;
+                    const float* r_w = rs_rw + (size_t) t * kPicks;
+                    for (int p = 0; p < k_exp; ++p) {
+                        const int ex = r_id[p];
+                        if (ex >= 0 && ex < n_exp) {
+                            const int ci = e_to_ci[(size_t) ex];
+                            if (ci >= 0) ent_rows[(size_t) ci].push_back({t, r_w[p]});
+                        }
+                    }
+                }
+                std::vector<size_t> slot0((size_t) ne, 0);
+                size_t tot_rows = 0;
+                for (int ci = 0; ci < ne; ++ci) {
+                    const size_t nr = ent_rows[(size_t) ci].size();
+                    if (nr != (size_t) je_cpu[(size_t) ci].rows || nr > (size_t) gg::kMxCpuMaxN) {
+                        e = "read share CPU offload: expert row count mismatch (" + std::to_string(nr) + " vs " +
+                            std::to_string(je_cpu[(size_t) ci].rows) + ")";
+                        return false;
+                    }
+                    slot0[(size_t) ci] = tot_rows;
+                    tot_rows += nr;
+                }
+                rs_cpu_out.resize(tot_rows * (size_t) E);
+                rs_cpu_meta.resize(tot_rows);
+                pools[0]->run(ne, [&](int ci) {
+                    if (any_run_abort_signal()) return;
+                    const auto& rows = ent_rows[(size_t) ci];
+                    const int nr = (int) rows.size();
+                    if (nr == 0) return;
+                    thread_local std::vector<uint8_t> tl_xq, tl_hq;
+                    thread_local std::vector<float> tl_h;
+                    const size_t xq_need = (size_t) nr * cpu_fm.act_bytes;
+                    const size_t h_need = (size_t) nr * (size_t) FF;
+                    const size_t hq_need = (size_t) nr * cpu_fm.h_bytes;
+                    if (tl_xq.size() < xq_need) tl_xq.resize(xq_need);
+                    if (tl_h.size() < h_need) tl_h.resize(h_need);
+                    if (tl_hq.size() < hq_need) tl_hq.resize(hq_need);
+                    const void* ap[gg::kMxCpuMaxN];
+                    float* hp[gg::kMxCpuMaxN];
+                    const void* hp_q[gg::kMxCpuMaxN];
+                    float* yp[gg::kMxCpuMaxN];
+                    for (int i = 0; i < nr; ++i) {
+                        const int tok = rows[(size_t) i].first;
+                        uint8_t* xqi = tl_xq.data() + (size_t) i * cpu_fm.act_bytes;
+                        gg::iq_cpu_quant(cpu_fm.gu_act, rs_x + (size_t) tok * (size_t) E, E, xqi);
+                        ap[i] = xqi;
+                        hp[i] = tl_h.data() + (size_t) i * (size_t) FF;
+                    }
+                    const auto& ce = je_cpu[(size_t) ci];
+                    gg::iq_cpu_gate_up(cpu_fm, ce.src[0], ce.src[1], ap, nr, hp, 0, FF, lim);
+                    for (int i = 0; i < nr; ++i) {
+                        uint8_t* hqi = tl_hq.data() + (size_t) i * cpu_fm.h_bytes;
+                        gg::iq_cpu_quant(cpu_fm.d_act, hp[i], FF, hqi);
+                        hp_q[i] = hqi;
+                        const size_t sl = slot0[(size_t) ci] + (size_t) i;
+                        yp[i] = rs_cpu_out.data() + sl * (size_t) E;
+                        rs_cpu_meta[sl] = rows[(size_t) i];
+                    }
+                    gg::iq_cpu_down(cpu_fm, ce.src[2], hp_q, nr, yp, 0, E);
+                });
+                if (any_run_abort_signal()) {
+                    e = "read share CPU offload aborted";
+                    return false;
+                }
+                rs_cpu_last_ms = now_ms() - t0;
+                return true;
+            });
+            cw.sh_cpu_job = true;
+            st_.cpu_n += (uint64_t) n_cpu;
+            st_.cpu_rows += cpu_rows_est;
+            st_.cpu_bytes += (double) n_cpu * (double) l.blob;
+        }
         cudaSetDevice(devs[(size_t) wdi].id);
         for (int e : je) cw.sh_took[(size_t) e] = 1;
         cw.sh_job = true;
@@ -11373,23 +11552,26 @@ struct Model::Impl {
     bool rs_take(Dev& d, Chunk& c, std::string& err) {
         if (!c.sh_job) return true;
         c.sh_job = false;
+        const bool gpu_job = c.sh_gpu_job, cpu_job = c.sh_cpu_job;
+        c.sh_gpu_job = c.sh_cpu_job = false;
         const int wdi = c.dev, T = c.sh_T;
         RsDev& rw = rs_dev[(size_t) wdi];
         RsDev& r = rs_dev[(size_t) (1 - wdi)];
         RsStat& st_ = rs_st[(size_t) wdi];
         CK(cudaEventRecord(rw.ev_w, d.st));
         kick(d.st);
-        // which ends first: the other GPU's share, or this one's own experts (its stream past them)
+        // which ends first: the other GPU's share (+ CPU singletons), or this one's own experts (its stream past them)
         const double t0 = now_ms();
         bool w_first = false;
         double t_w = 0;
         RsWorker& wk = *rs_wk[1 - wdi];
+        bool gpu_done = !gpu_job, cpu_done = !cpu_job;
         for (;;) {
             if (chunk_sig.is_aborted() || eg_abort.load(std::memory_order_acquire)) {
                 err = "read share aborted";
                 return false;
             }
-            if (wk.done.load(std::memory_order_acquire) == c.sh_seq) {   // (this layer's job queued: then its end)
+            if (!gpu_done && wk.done.load(std::memory_order_acquire) == c.sh_seq) {   // (this layer's job queued: then its end)
                 {
                     std::lock_guard<std::mutex> lk(wk.mu);
                     if (!wk.ok) {
@@ -11398,9 +11580,20 @@ struct Model::Impl {
                     }
                 }
                 const cudaError_t q = cudaEventQuery(r.ev_done);
-                if (q == cudaSuccess) break;
-                if (q != cudaErrorNotReady) CK(q);
+                if (q == cudaSuccess) gpu_done = true;
+                else if (q != cudaErrorNotReady) CK(q);
             }
+            if (!cpu_done && rs_cpu_wk->done.load(std::memory_order_acquire) == c.sh_cpu_seq) {
+                {
+                    std::lock_guard<std::mutex> lk(rs_cpu_wk->mu);
+                    if (!rs_cpu_wk->ok) {
+                        err = rs_cpu_wk->err.empty() ? "read share: CPU offload job failed" : rs_cpu_wk->err;
+                        return false;
+                    }
+                }
+                cpu_done = true;
+            }
+            if (gpu_done && cpu_done) break;
             if (!w_first && cudaEventQuery(rw.ev_w) == cudaSuccess) {
                 w_first = true;
                 t_w = now_ms();
@@ -11408,13 +11601,29 @@ struct Model::Impl {
             if (!flow_pump(c, err)) return false;
             std::this_thread::yield();
         }
+        if (cpu_job) {
+            st_.cpu_ms += rs_cpu_last_ms;
+            if (!gpu_job) std::memset(rs_part, 0, (size_t) T * (size_t) g.dim * sizeof(float));
+            const int E = g.dim;
+            for (size_t s = 0; s < rs_cpu_meta.size(); ++s) {
+                const int tok = rs_cpu_meta[s].first;
+                const float w = rs_cpu_meta[s].second;
+                float* dst = rs_part + (size_t) tok * (size_t) E;
+                const float* sy = rs_cpu_out.data() + s * (size_t) E;
+                for (int k = 0; k < E; ++k) dst[k] += w * sy[k];
+            }
+            if (!w_first && cudaEventQuery(rw.ev_w) == cudaSuccess) {
+                w_first = true;
+                t_w = now_ms();
+            }
+        }
         const double t1 = now_ms();
         if (rs_trace) {   // (the share's end; its own GPU work's end, waited for here)
             c.sh_tr[4] = t1;
             if (!w_first) CK(cudaEventSynchronize(rw.ev_w));
             c.sh_tr[5] = w_first ? t_w : now_ms();
         }
-        if (rs_check) {   // (DS4_READ_ASSIST_CHECK: the two GPUs' sums of the same share)
+        if (rs_check && gpu_job) {   // (DS4_READ_ASSIST_CHECK: the two GPUs' sums of the same share)
             double mx = 0, sq = 0, dq = 0;
             bool same = true;
             for (size_t i = 0; i < (size_t) T * g.dim; ++i) {
@@ -11432,9 +11641,11 @@ struct Model::Impl {
         }
         if (w_first) st_.wait_ms += t1 - t_w;
         else ++st_.early;
-        float jm = 0;
-        if (cudaEventElapsedTime(&jm, r.ev_t0, r.ev_done) == cudaSuccess) st_.job_ms += jm;
-        cudaGetLastError();
+        if (gpu_job) {
+            float jm = 0;
+            if (cudaEventElapsedTime(&jm, r.ev_t0, r.ev_done) == cudaSuccess) st_.job_ms += jm;
+            cudaGetLastError();
+        }
         (void) t0;
         if (!rs_fixed) {   // (the working GPU idle for it: less; else more)
             double& f = rs_frac[(size_t) wdi];
@@ -11450,13 +11661,18 @@ struct Model::Impl {
         for (int wdi = 0; wdi < 2; ++wdi) {
             const RsStat& s = rs_st[wdi];
             if (s.layers == 0) continue;
+            char cbuf[128] = "";
+            if (s.cpu_n > 0)
+                std::snprintf(cbuf, sizeof cbuf, "; CPU %llu experts (%llu rows, %.1f GB, %.0f ms)",
+                              (unsigned long long) s.cpu_n, (unsigned long long) s.cpu_rows, s.cpu_bytes / 1e9,
+                              s.cpu_ms);
             std::fprintf(stderr,
                          "ds4 read share, CUDA%d's layers: %d tokens; CUDA%d computed %llu of their streamed experts "
-                         "(%llu rows, %.1f GB over its link) in %llu layers, its jobs %.0f ms; CUDA%d waited %.0f ms for "
+                         "(%llu rows, %.1f GB over its link) in %llu layers, its jobs %.0f ms%s; CUDA%d waited %.0f ms for "
                          "them (the share first in %llu layers); %llu experts of more than %d rows off MMQ, %llu layers kept whole; share now "
                          "%.2f\n",
                          devs[(size_t) wdi].id, n, devs[(size_t) (1 - wdi)].id, (unsigned long long) s.n,
-                         (unsigned long long) s.rows, s.bytes / 1e9, (unsigned long long) s.layers, s.job_ms,
+                         (unsigned long long) s.rows, s.bytes / 1e9, (unsigned long long) s.layers, s.job_ms, cbuf,
                          devs[(size_t) wdi].id, s.wait_ms, (unsigned long long) s.early, (unsigned long long) s.big,
                          rs_max_rows, (unsigned long long) s.kept, rs_frac[wdi]);
             for (const auto& a : rs_trv[wdi])
@@ -26551,7 +26767,7 @@ struct Model::Impl {
         const double tr1 = rtime_v ? now_ms() : 0.0;
         pp_mark(4);
         if (!seed_drafter(p0, m + 1, 0, err)) return false;
-        observe_tree_cost(T, last_draft_ms + (now_ms() - tv));
+        if (!last_step_graphed_cap) observe_tree_cost(T, last_draft_ms + (now_ms() - tv));
         if (rtime_v) {
             cudaSetDevice(devs[(size_t) d_dev].id);
             CK(cudaStreamSynchronize(devs[(size_t) d_dev].st));
@@ -33668,10 +33884,16 @@ struct Model::Impl {
                part_run || part_srv);
         uint64_t rs_n0[2] = {rs_st[0].n, rs_st[1].n};
         double rs_b0[2] = {rs_st[0].bytes, rs_st[1].bytes};
+        uint64_t rs_cn0[2] = {rs_st[0].cpu_n, rs_st[1].cpu_n};
+        uint64_t rs_cr0[2] = {rs_st[0].cpu_rows, rs_st[1].cpu_rows};
+        double rs_cb0[2] = {rs_st[0].cpu_bytes, rs_st[1].cpu_bytes};
         struct RsEnd {   // (every way out: quiesce share jobs and their GPU work before releasing run state so
             Impl* p;     //  cleanup on error never races an in-flight read-assist worker)
             uint64_t n0[2];
             double b0[2];
+            uint64_t cn0[2];
+            uint64_t cr0[2];
+            double cb0[2];
             ~RsEnd() {
                 if (p->rs_run) {
                     p->rs_quiesce();
@@ -33684,11 +33906,18 @@ struct Model::Impl {
                             p->read_diag_devs[(size_t) hdi].copied += (int64_t) dn;
                             p->read_diag_devs[(size_t) hdi].stream_mb += db / 1e6;
                         }
+                        if (p->rs_st[wdi].cpu_n > cn0[wdi])
+                            p->read_diag_rs_cpu_n += (int64_t) (p->rs_st[wdi].cpu_n - cn0[wdi]);
+                        if (p->rs_st[wdi].cpu_rows > cr0[wdi])
+                            p->read_diag_rs_cpu_rows += (int64_t) (p->rs_st[wdi].cpu_rows - cr0[wdi]);
+                        if (p->rs_st[wdi].cpu_bytes > cb0[wdi])
+                            p->read_diag_rs_cpu_mb += (p->rs_st[wdi].cpu_bytes - cb0[wdi]) / 1e6;
                     }
                 }
                 p->rs_run = false;
             }
-        } rs_end_{this, {rs_n0[0], rs_n0[1]}, {rs_b0[0], rs_b0[1]}};
+        } rs_end_{this, {rs_n0[0], rs_n0[1]}, {rs_b0[0], rs_b0[1]},
+                  {rs_cn0[0], rs_cn0[1]}, {rs_cr0[0], rs_cr0[1]}, {rs_cb0[0], rs_cb0[1]}};
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
@@ -34500,6 +34729,11 @@ struct Model::Impl {
         prof_window = prof_on || (layout_probe && st.prof_rows < kWin);
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
+        last_step_graphed_cap = false;
+#if !defined(MAYA_USE_HIP)
+        if (!tspec.active && p0 < kGraphFirstPos && graphs_eligible(T))
+            last_step_graphed_cap = true;
+#endif
         const double tl = now_ms();
         if (!tspec.active && graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
             for (Dev& e : devs)
@@ -34619,6 +34853,8 @@ struct Model::Impl {
     // kernels in the same order with the same values: the outputs are the eager path's, bit for bit.
     bool graphs_step = false;   // (MAYA_DS4_GRAPHS: this window is a decode step's - step() / verify() - not a prompt's)
     int read_diag_runs = 0, read_diag_win_runs = 0, read_diag_chunk_runs = 0;
+    int64_t read_diag_rs_cpu_n = 0, read_diag_rs_cpu_rows = 0;
+    double read_diag_rs_cpu_mb = 0.0;
     std::atomic<int64_t> read_diag_rows[5]{};
     std::vector<Model::ReadDevDiag> read_diag_devs;
 #if !defined(MAYA_USE_HIP)
@@ -34764,10 +35000,13 @@ struct Model::Impl {
         mix(hf_mask);
         return h;
     }
-    bool graphs_want(int64_t p0, int T) {
+    bool graphs_eligible(int T) {
         if (graphs_max_win() > 0 && graphs_win_n >= (unsigned) graphs_max_win()) return false;   // (the same-state
         return graphs_armed && graphs_step && wplan.nrow == 0 && wplan.vl == 0 && wplan.async &&               //  gate's toggle:
-               p0 >= kGraphFirstPos && T <= kWin && graphs_gate();   //  graphs for the first N decode windows)
+               T <= kWin && graphs_gate();   //  graphs for the first N decode windows)
+    }
+    bool graphs_want(int64_t p0, int T) {
+        return p0 >= kGraphFirstPos && graphs_eligible(T);
     }
     // (MAYA_DS4_GRAPHS_MAX_WIN=N, a test toggle: graphs for the process's first N decode-step windows, then eager -
     // with the serve's prefix cache, one request replays N graph windows and the next, the same prompt's state,
@@ -35417,6 +35656,7 @@ struct Model::Impl {
                     if (!ferrs[di].empty())
                         std::fprintf(stderr, "ds4: graphs: member %zu's fill did not run: %s\n", di,
                                      ferrs[di].c_str());
+            last_step_graphed_cap = true;
             restore();
             if (!eager()) return false;
             if (++graphs_capfails >= 3) disarm("a window's fill would not run (the debug names the refusal)");
@@ -35549,6 +35789,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: graphs fuse: un-bent entry %d (grid back %u)\n", bent_ix,
                              bent->grid.x);
         }
+        last_step_graphed_cap = true;
         restore();
         gscratch = GraphWin();
         gscratch.mem.assign(devs.size(), GraphMem());
@@ -37840,6 +38081,7 @@ struct Model::Impl {
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
     // rows it keeps), without it every row seeds its conversation's drafter rings here
     bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+        last_step_graphed_cap = false;
         // DS4_TRUNK_HOST_TIMING=1 (off by default): the host's time in a step, without a profiler - pre (the plan and the
         // window's setup), launch (the layers' launches), sync (the wait for the step's GPU work), tick (cache_tick), and
         // the gap since the previous step ended (the drafter, the sampler, the host between steps); every 50 steps one line
@@ -39126,10 +39368,14 @@ Model::GraphDiag Model::graph_diag() const {
 #endif
     return gd;
 }
+bool Model::last_step_captured_graph() const { return p_->last_step_graphed_cap; }
 void Model::reset_read_diag() {
     p_->read_diag_runs = 0;
     p_->read_diag_win_runs = 0;
     p_->read_diag_chunk_runs = 0;
+    p_->read_diag_rs_cpu_n = 0;
+    p_->read_diag_rs_cpu_rows = 0;
+    p_->read_diag_rs_cpu_mb = 0.0;
     for (int i = 0; i < 5; ++i) p_->read_diag_rows[i].store(0, std::memory_order_relaxed);
     p_->read_diag_devs.assign(p_->devs.size(), {});
     for (size_t i = 0; i < p_->devs.size(); ++i) p_->read_diag_devs[i].dev_id = p_->devs[i].id;
@@ -39139,6 +39385,9 @@ Model::ReadDiag Model::read_diag() const {
     rd.runs = p_->read_diag_runs;
     rd.win_runs = p_->read_diag_win_runs;
     rd.chunk_runs = p_->read_diag_chunk_runs;
+    rd.rs_cpu_n = p_->read_diag_rs_cpu_n;
+    rd.rs_cpu_rows = p_->read_diag_rs_cpu_rows;
+    rd.rs_cpu_mb = p_->read_diag_rs_cpu_mb;
     for (int i = 0; i < 5; ++i) rd.row_hist[i] = p_->read_diag_rows[i].load(std::memory_order_relaxed);
     rd.devs = p_->read_diag_devs;
     return rd;
