@@ -8015,9 +8015,12 @@ void moe_x_finish(float* acc, const long long* acc64, size_t n, cudaStream_t s) 
 void moe_combine(float* acc, const float* y, const int* pos, const float* w, int T, int k, int r0, int r1, int dim,
                  cudaStream_t s) {
     if (r1 <= r0 || T <= 0) return;
+#if !defined(MAYA_USE_HIP)
     if ((dim & 3) == 0 && (((uintptr_t) acc | (uintptr_t) y) & 15u) == 0u) {
         pdl_launch(moe_combine_f4_kernel, T, kThreads, 0, s, acc, y, pos, w, k, r0, r1, dim / 4);
-    } else {
+    } else
+#endif
+    {
         pdl_launch(moe_combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, acc, y, pos, w, k, r0, r1, dim);
     }
 }

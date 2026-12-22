@@ -1325,6 +1325,7 @@ __global__ void __launch_bounds__(kThreads, (NE <= 6 && !PS && (T == kIQ2_XXS ||
             __syncthreads();
             if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
             __syncthreads();
+#if !defined(MAYA_USE_HIP)
             if (ne == 1) {
                 const int e0 = es[0];
 #pragma unroll 1
@@ -1355,6 +1356,9 @@ __global__ void __launch_bounds__(kThreads, (NE <= 6 && !PS && (T == kIQ2_XXS ||
                     if (lane == 0) a.part[(size_t) e0 * a.n_embd + row] = v;
                 }
             } else if constexpr (NE > 1) {
+#else
+            {
+#endif
 #pragma unroll 1
                 for (int p = 0; p < RP; ++p) {
                     const int row = ((bx * RP + p) * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
@@ -2491,7 +2495,11 @@ void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
     //  -17% at one and 2-5% slower at more, its doubled sums' registers; other types: as before)
     if constexpr ((T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1)) && EPI == 0 && kGuRW == 1) {
         const int gp = gu_pair_mode();
+#if defined(MAYA_USE_HIP)
+        const bool tail_gap = true;   // keep 1219 IQ2_XXS pairing active on gfx1030 (5120 width)
+#else
         const bool tail_gap = ((a.n_embd / 32) % 32) != 0;
+#endif
         if (gp > 0 && (gp >= 2 || tail_gap) && grid.x % 2 == 0 && a.n_embd / 32 >= 32) {
             pdl_launch(gate_up_kernel<T, NE, 1, false, 2, EPI, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
                        (int) grid.y);

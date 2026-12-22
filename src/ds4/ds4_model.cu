@@ -27901,7 +27901,7 @@ struct Model::Impl {
                     }
                     // Cache l.i_wq_b in FP16 in c.w16 once across all indexer slabs instead of reconstructing every slab!
                     uint16_t* iwqb_16 = nullptr;
-                    if (it1 - it0 > air && c.w16 != nullptr && can_cache_mat_f16(l.i_wq_b) &&
+                    if (!prompt_f16(d) && it1 - it0 > air && c.w16 != nullptr && can_cache_mat_f16(l.i_wq_b) &&
                         (size_t) l.i_wq_b.k * (size_t) l.i_wq_b.n <= c.w16_elems &&
                         reconstruct_cache_mat_f16(l.i_wq_b, 0, l.i_wq_b.n, c.w16, s)) {
                         iwqb_16 = c.w16;
@@ -28644,8 +28644,14 @@ struct Model::Impl {
         // are ready and ring slots free, not only once the bounds are back (DS4_FLOW_PUMP_WAIT=0: wait as before)
         static const bool pump_wait = std::getenv("DS4_FLOW_PUMP_WAIT") == nullptr ||
                                       std::atoi(std::getenv("DS4_FLOW_PUMP_WAIT")) != 0;
+        const bool use_ev_bounds =
+#if defined(MAYA_USE_HIP)
+            !c.flow && c.ev_bounds != nullptr;
+#else
+            c.ev_bounds != nullptr;
+#endif
         if (c.flow && pump_wait)
-            while ((c.ev_bounds != nullptr ? cudaEventQuery(c.ev_bounds) : cudaStreamQuery(s)) == cudaErrorNotReady) {
+            while ((use_ev_bounds ? cudaEventQuery(c.ev_bounds) : cudaStreamQuery(s)) == cudaErrorNotReady) {
                 if (chunk_sig.is_aborted()) {
                     err = "chunk run aborted";
                     return false;
@@ -28653,7 +28659,7 @@ struct Model::Impl {
                 if (!flow_pump(c, err)) return false;
                 std::this_thread::yield();
             }
-        if (c.ev_bounds != nullptr) CK(cudaEventSynchronize(c.ev_bounds));
+        if (use_ev_bounds) CK(cudaEventSynchronize(c.ev_bounds));
         else CK(cudaStreamSynchronize(s));
         if (chunk_sig.is_aborted()) {
             err = "chunk run aborted";
