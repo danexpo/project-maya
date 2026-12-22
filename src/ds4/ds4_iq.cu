@@ -3388,7 +3388,7 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
 }
 
 bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cudaStream_t s) {
-    if (a.act != 0 || (a.tu != 0 && a.tg != a.tu) || a.n_ff % 32 != 0 || ne_max < 1 || ne_max > 8 || hq == nullptr ||
+    if (a.act != 0 || (a.tu != 0 && a.tg != a.tu) || a.n_ff % 32 != 0 || ne_max < 1 || ne_max > 5 || hq == nullptr ||
         hd == nullptr)
         return false;
     const dim3 grid((unsigned) (a.n_ff / 32), (unsigned) groups);

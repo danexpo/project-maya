@@ -8291,6 +8291,30 @@ bool index_dp4a_want() {
     return v == 2;
 }
 #endif
+#if defined(MAYA_USE_HIP)
+bool index_sdot4_want() {
+    static const bool sdot4_env = [] {
+        const char* e = ds4_k_env("DS4_INDEX_SDOT4");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (!sdot4_env) return false;
+    static std::atomic<uint64_t> sdot4_checked{0}, sdot4_cap{0};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    const uint64_t bit = 1ull << dev;
+    if (!(sdot4_checked.load(std::memory_order_relaxed) & bit)) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+            (std::strncmp(p.gcnArchName, "gfx906", 6) == 0 || std::strncmp(p.gcnArchName, "gfx103", 6) == 0)) {
+            if (!(sdot4_cap.fetch_or(bit) & bit))
+                std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on sdot4 int8 (DS4_INDEX_SDOT4=1)\n", dev,
+                             p.gcnArchName);
+        }
+        sdot4_checked.fetch_or(bit);
+    }
+    return (sdot4_cap.load(std::memory_order_relaxed) & bit) != 0;
+}
+#endif
 int index_tc_env_val() {
     static const int v = [] {
         const char* e = std::getenv("DS4_INDEX_TC");
@@ -8443,32 +8467,11 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #endif
     const dim3 grid(cdiv(n, kThreads), T);
 #if defined(MAYA_USE_HIP)
-    if (tc && kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32) {
-        static const bool sdot4_env = [] {
-            const char* e = ds4_k_env("DS4_INDEX_SDOT4");
-            return e != nullptr && std::atoi(e) != 0;
-        }();
-        if (sdot4_env) {
-            static std::atomic<uint64_t> sdot4_checked{0}, sdot4_cap{0};
-            int dev = 0;
-            cudaGetDevice(&dev);
-            if (!(sdot4_checked.load(std::memory_order_relaxed) >> dev & 1u)) {
-                cudaDeviceProp p{};
-                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                    (std::strncmp(p.gcnArchName, "gfx906", 6) == 0 || std::strncmp(p.gcnArchName, "gfx103", 6) == 0)) {
-                    sdot4_cap.fetch_or(1ull << dev);
-                    std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on sdot4 int8 (DS4_INDEX_SDOT4=1)\n", dev,
-                                 p.gcnArchName);
-                }
-                sdot4_checked.fetch_or(1ull << dev);
-            }
-            if (sdot4_cap.load(std::memory_order_relaxed) >> dev & 1u) {
-                const size_t sdot_smem = (size_t) (heads * (hd / 4 + hd / 32) + heads) * sizeof(float);
-                pdl_launch(index_score_sdot4_kernel<128>, grid, kThreads, sdot_smem, s, q, w, (const uint8_t*) k, heads,
-                           n, cand, cand_stride, blk, lim, out, out_stride);
-                return;
-            }
-        }
+    if (tc && kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32 && !lim.tree_on && index_sdot4_want()) {
+        const size_t sdot_smem = (size_t) (heads * (hd / 4 + hd / 32) + heads) * sizeof(float);
+        pdl_launch(index_score_sdot4_kernel<128>, grid, kThreads, sdot_smem, s, q, w, (const uint8_t*) k, heads,
+                   n, cand, cand_stride, blk, lim, out, out_stride);
+        return;
     }
 #endif
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
@@ -8485,6 +8488,8 @@ bool index_rows_ok() {
     if (index_tc_want()) return false;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     if (index_dp4a_want()) return false;
+#elif defined(MAYA_USE_HIP)
+    if (index_sdot4_want()) return false;
 #endif
 #if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
     if (index_tc_env_val() != 0 && sm120a::device_ready()) return false;
@@ -9120,7 +9125,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         }
 #endif
 #if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
-        if (attn_dot2_mode() >= 1 && attn_dot2_ok()) {
+        if (!a.tree && attn_dot2_mode() >= 1 && attn_dot2_ok()) {
             const uint8_t* c = (const uint8_t*) ckv;
             if (heads % 32 == 0 && (heads / 32) * T >= sm_count()) {
                 pdl_launch(sparse_attn_dot2_wide_kernel, dim3(heads / 32, T), 512, 0, s, q, win, c, sel, sel_stride, a,
@@ -9144,7 +9149,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     // the BF16 rows' kernel itself (heads_per_block -1: this way at any T)
     const bool few =
 #if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
-        !(attn_dot2_mode() >= 2 && attn_dot2_ok() && heads_per_block != -1) &&
+        !(attn_dot2_mode() >= 2 && attn_dot2_ok() && !a.tree && heads_per_block != -1) &&
 #endif
         (heads_per_block == -1 || (heads_per_block == 0 && T <= kAttnScratchT));   // (0: attn_few)
     if (few && attn_scr_fits(T, sel_stride, scr)) {
@@ -9216,7 +9221,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     const uint8_t* c = (const uint8_t*) ckv;
 #if defined(MAYA_USE_HIP)
 #if !defined(MAYA_HIP_WAVE64)
-    if (attn_dot2_mode() >= 2 && attn_dot2_ok() && heads_per_block == 0) {
+    if (!a.tree && attn_dot2_mode() >= 2 && attn_dot2_ok() && heads_per_block == 0) {
         if (G == 8) pdl_launch(sparse_attn_dot2_kernel<8>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
         else if (G == 4) pdl_launch(sparse_attn_dot2_kernel<4>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
         else if (G == 2) pdl_launch(sparse_attn_dot2_kernel<2>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);

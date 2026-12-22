@@ -8390,10 +8390,11 @@ struct Model::Impl {
                         has_eg = has_eg || l.eg >= 0;
                         has_first = has_first || l.il == 0;
                         stride = std::max(stride, align256(unit(member(l, m))));
-                        if (tp_miss_balance_env() && l.nm == 2) {
+                        if (tp_miss_balance_env() && l.nm == 2 && l.yc_n == 0 && helper_n == 0 && !rh_lead) {
                             const int od = member(l, 1 - m).dev;
                             auto it_me = link_bw.find(d.id), it_ot = link_bw.find(devs[(size_t) od].id);
-                            if (it_me != link_bw.end() && it_ot != link_bw.end() && it_me->second >= it_ot->second)
+                            if (it_me != link_bw.end() && it_ot != link_bw.end() && it_ot->second > 0.0 &&
+                                it_me->second / it_ot->second >= 1.15)
                                 stride = std::max(stride, align256(unit(member(l, 1 - m))));
                         }
                         lend = lend && l.nm == 1 && (l.lay.fmt == gg::kFmtMXFP4 ? borrow_on : ((l.lay.fmt == 0 || l.lay.fmt == fq::kFmtFITQ) && x3l && l.n_cls == 1));
@@ -10918,13 +10919,41 @@ struct Model::Impl {
     }
     // every share job ended and its GPU work done (the run's end, its every way out)
     void rs_quiesce() {
-        for (int di = 0; di < 2; ++di)
-            if (rs_wk[di]) rs_idle(di);
-        for (size_t di = 0; di < rs_dev.size(); ++di) {
-            cudaSetDevice(devs[di].id);
-            for (cudaStream_t q : {rs_dev[di].s, rs_dev[di].cp, rs_dev[di].d2h}) (void) cudaStreamSynchronize(q);
+        if (is_drain_broken()) return;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (int di = 0; di < 2; ++di) {
+            if (!rs_wk[di]) continue;
+            RsWorker& w = *rs_wk[di];
+            while (w.done.load(std::memory_order_acquire) != w.posted.load(std::memory_order_acquire)) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    mark_drain_broken();
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
         }
-        cudaGetLastError();
+        for (size_t di = 0; di < rs_dev.size(); ++di) {
+            if (cudaSetDevice(devs[di].id) != cudaSuccess) {
+                (void) cudaGetLastError();
+                mark_drain_broken();
+                return;
+            }
+            const cudaStream_t qlist[3] = {rs_dev[di].s, rs_dev[di].cp, rs_dev[di].d2h};
+            for (cudaStream_t q : qlist) {
+                if (q == nullptr) continue;
+                while (true) {
+                    const cudaError_t r = cudaStreamQuery(q);
+                    if (r == cudaSuccess) break;
+                    if (r != cudaErrorNotReady || std::chrono::steady_clock::now() >= deadline) {
+                        (void) cudaGetLastError();
+                        mark_drain_broken();
+                        return;
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+            }
+        }
+        (void) cudaGetLastError();
     }
     // worker cdi's jobs all ended (their work queued; their GPU work may still run)
     void rs_idle(int cdi) {
@@ -11356,6 +11385,10 @@ struct Model::Impl {
         double t_w = 0;
         RsWorker& wk = *rs_wk[1 - wdi];
         for (;;) {
+            if (chunk_sig.is_aborted() || eg_abort.load(std::memory_order_acquire)) {
+                err = "read share aborted";
+                return false;
+            }
             if (wk.done.load(std::memory_order_acquire) == c.sh_seq) {   // (this layer's job queued: then its end)
                 {
                     std::lock_guard<std::mutex> lk(wk.mu);
@@ -25871,7 +25904,12 @@ struct Model::Impl {
             std::fill(row, row + (h - take), -1);
             std::copy(toks.begin() + (end - take), toks.begin() + end, row + (h - take));
         }
-        h2d(kSmPenRows, d_pen, h_pen, (size_t) T * (size_t) h * sizeof(int32_t), s != nullptr ? s : d.st);
+        if (h2d(kSmPenRows, d_pen, h_pen, (size_t) T * (size_t) h * sizeof(int32_t), s != nullptr ? s : d.st) != cudaSuccess) {
+            std::fprintf(stderr, "ds4: penalty rows upload failed - penalties skipped for this step\n");
+            sp.penalty_last_n = 0;
+            h = 0;
+            return nullptr;
+        }
         sp.penalty_last_n = h;
         sp.penalty_repeat = pen_repeat;
         sp.penalty_freq = pen_freq;
@@ -25908,7 +25946,10 @@ struct Model::Impl {
         }
         for (int i = 0; i < T; ++i) h_lp_ids[i] = ids[i];
         if (lp_force >= 0) h_lp_ids[T - 1] = lp_force;
-        h2d(kSmLpIds, d_lp_ids, h_lp_ids, (size_t) T * sizeof(int32_t), d.st);
+        if (h2d(kSmLpIds, d_lp_ids, h_lp_ids, (size_t) T * sizeof(int32_t), d.st) != cudaSuccess) {
+            std::fprintf(stderr, "ds4: the logprobs' rows: input upload failed\n");
+            return;
+        }
         maya::kernels::SamplerParams sp;
         int h = 0;
         const int* hr = pen_rows(end0, T, sp, h, hist);
@@ -27015,7 +27056,9 @@ struct Model::Impl {
             }
             G.peer_arb = a;
             G.peer_arb_on = true;
-            std::fprintf(stderr, "ds4: exact peer prefill all-reduce enabled on GPU%d/GPU%d (%zu MiB/rank%s)%s\n",
+            const bool peer_f16 = ds4_env("DS4_PEER_AR_F16") != nullptr && std::atoi(ds4_env("DS4_PEER_AR_F16")) != 0;
+            std::fprintf(stderr, "ds4: %s peer prefill all-reduce enabled on GPU%d/GPU%d (%zu MiB/rank%s)%s\n",
+                         peer_f16 ? "FP16" : "exact",
                          devs[(size_t) G.mem[0]].id, devs[(size_t) G.mem[1]].id,
                          (2 * a[0].stride * sizeof(float)) >> 20,
                          a[0].stride < G.arb.stride ? ", a piece ring" : "",
@@ -28327,7 +28370,9 @@ struct Model::Impl {
         mcfg.n_vs = hp_v0;
         mcfg.nh_stream = std::max(0, (int) L0.host_list.size() - L0.yc_n);
         const MoeSlabPlan moe_plan = plan_group_moe_slab_ar(mcfg, mlist.data(), nm);
-        const bool moe_slab_on = moe_plan.use_slab && !tp_miss_balance_env();
+        int bal_fm = 0, bal_sm = 1;
+        double bal_bf = 0.0, bal_bs = 0.0;
+        const bool moe_slab_on = moe_plan.use_slab && !tp_miss_balance_pair(L0, bal_fm, bal_sm, bal_bf, bal_bs);
         const std::vector<int>& moe_s0 = moe_plan.s0;
         const std::vector<int>& moe_na = moe_plan.na;
         const int n_msl = (int) moe_na.size();
@@ -32922,6 +32967,8 @@ struct Model::Impl {
                              {&l.gate_bias, "ffn.gate.bias"}, {&l.gate_bias_vl, "ffn.gate.bias_vl"},
                              {&l.c_norm, "attn.compressor.norm.weight"}, {&l.ik_norm, "attn.indexer.k_norm.weight"}})
             if (*p.first && (!values(p.second) || !take(*p.first, values(p.second) * 4, false))) return false;
+        if (l.hca_fn16 && (!values("hc_attn_fn") || !take(l.hca_fn16, values("hc_attn_fn") * 2, false))) return false;
+        if (l.hcf_fn16 && (!values("hc_ffn_fn") || !take(l.hcf_fn16, values("hc_ffn_fn") * 2, false))) return false;
         if (l.gate_w.f && !take(l.gate_w.f, (size_t) l.n_exp * g.dim * 4, false)) return false;
         if (l.gate_w.h && !take(l.gate_w.h, (size_t) l.n_exp * g.dim * 2, false)) return false;
         if (l.i_wproj && !take(l.i_wproj, values("attn.indexer.weights_proj.weight") * 2, false)) return false;
@@ -33159,12 +33206,16 @@ struct Model::Impl {
 
     bool read_split_end(ReadSplitRun& r, std::string& err) {
         if (r.home.empty() && r.pinned.empty()) return true;
-        bool ok = true;
-        for (size_t di = 0; di < devs.size(); ++di) {
-            cudaError_t e = cudaSetDevice(devs[di].id);
-            if (e == cudaSuccess) e = cudaStreamSynchronize(devs[di].st);
-            if (e == cudaSuccess) e = cudaStreamSynchronize(chunks[di]->cs);
-            if (e != cudaSuccess) { ok = false; err = cudaGetErrorString(e); }
+        bool ok = !is_drain_broken();
+        if (ok) {
+            for (size_t di = 0; di < devs.size(); ++di) {
+                cudaError_t e = cudaSetDevice(devs[di].id);
+                if (e == cudaSuccess) e = cudaStreamSynchronize(devs[di].st);
+                if (e == cudaSuccess) e = cudaStreamSynchronize(chunks[di]->cs);
+                if (e != cudaSuccess) { ok = false; err = cudaGetErrorString(e); }
+            }
+        } else {
+            err = kDrainBroken;
         }
         if (!r.home.empty())
             for (const auto& s : r.state)
@@ -33615,13 +33666,29 @@ struct Model::Impl {
         // (DS4_READ_ASSIST: whether this run shares - one chunk of a plan of one, no read split, not a pool part; off again on every way out)
         rs_arm((int) run.T.size(), run.T[0], lm, split_multi || !read_split_run.home.empty() || !read_split_run.pinned.empty() ||
                part_run || part_srv);
+        uint64_t rs_n0[2] = {rs_st[0].n, rs_st[1].n};
+        double rs_b0[2] = {rs_st[0].bytes, rs_st[1].bytes};
         struct RsEnd {   // (every way out: quiesce share jobs and their GPU work before releasing run state so
             Impl* p;     //  cleanup on error never races an in-flight read-assist worker)
+            uint64_t n0[2];
+            double b0[2];
             ~RsEnd() {
-                if (p->rs_run) p->rs_quiesce();
+                if (p->rs_run) {
+                    p->rs_quiesce();
+                    // Fold completed read-assist expert transfers into each helper GPU's read_diag_devs
+                    for (int wdi = 0; wdi < 2; ++wdi) {
+                        const int hdi = 1 - wdi;
+                        if ((size_t) hdi < p->read_diag_devs.size()) {
+                            const uint64_t dn = p->rs_st[wdi].n >= n0[wdi] ? p->rs_st[wdi].n - n0[wdi] : 0;
+                            const double db = p->rs_st[wdi].bytes >= b0[wdi] ? p->rs_st[wdi].bytes - b0[wdi] : 0.0;
+                            p->read_diag_devs[(size_t) hdi].copied += (int64_t) dn;
+                            p->read_diag_devs[(size_t) hdi].stream_mb += db / 1e6;
+                        }
+                    }
+                }
                 p->rs_run = false;
             }
-        } rs_end_{this};
+        } rs_end_{this, {rs_n0[0], rs_n0[1]}, {rs_b0[0], rs_b0[1]}};
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
@@ -33744,7 +33811,8 @@ struct Model::Impl {
                     continue;
                 }
                 const bool has_chunk = di < chunks.size() && chunks[di] != nullptr;
-                const cudaStream_t dev_streams[8] = {
+                const bool has_rs = di < rs_dev.size();
+                const cudaStream_t dev_streams[11] = {
                     devs[di].st,
                     devs[di].st2,
                     has_chunk ? chunks[di]->cs : nullptr,
@@ -33753,6 +33821,9 @@ struct Model::Impl {
                     has_chunk ? chunks[di]->ar_s : nullptr,
                     has_chunk ? chunks[di]->ar_aux.s2 : nullptr,
                     has_chunk ? chunks[di]->ar_aux2.s2 : nullptr,
+                    has_rs ? rs_dev[di].s : nullptr,
+                    has_rs ? rs_dev[di].cp : nullptr,
+                    has_rs ? rs_dev[di].d2h : nullptr,
                 };
                 if (bounded_drain) {
                     if (!drain_streams_bounded(dev_streams, poll_cuda_stream, [this] { wake_aborted_waits(); },
@@ -35435,6 +35506,9 @@ struct Model::Impl {
                 graphs_consec_recaps = 0;
                 graphs_churn_bits <<= 1;
                 if (graphs_churn_seen < 64) ++graphs_churn_seen;
+                const size_t hit_idx = (size_t) (w - gwins.data());
+                if (hit_idx + 1 < gwins.size())
+                    std::rotate(gwins.begin() + (ptrdiff_t) hit_idx, gwins.begin() + (ptrdiff_t) hit_idx + 1, gwins.end());
                 return true;
             }
             err.clear();
@@ -35606,6 +35680,11 @@ struct Model::Impl {
             }
             ++graphs_launched;
         }
+        if (w_was_recap) {
+            const size_t rec_idx = (size_t) (w - gwins.data());
+            if (rec_idx + 1 < gwins.size())
+                std::rotate(gwins.begin() + (ptrdiff_t) rec_idx, gwins.begin() + (ptrdiff_t) rec_idx + 1, gwins.end());
+        }
         if (w_was_recap || w_was_evict) {
             graphs_churn_bits = (graphs_churn_bits << 1) | 1ULL;
             if (graphs_churn_seen < 64) ++graphs_churn_seen;
@@ -35614,6 +35693,9 @@ struct Model::Impl {
             if ((w_was_recap && graphs_consec_recaps > kGraphReCap) ||
                 (graphs_churn_seen >= 48 && churn_n > 32))
                 disarm("a shape that keeps leaving or evicting its buckets");
+        } else {
+            graphs_churn_bits <<= 1;
+            if (graphs_churn_seen < 64) ++graphs_churn_seen;
         }
         return true;
     }

@@ -39,7 +39,8 @@ int main() {
     cudaGetDevice(&dev);
     cudaGetDeviceProperties(&prop, dev);
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    const char* dp_env = std::getenv("DS4_INDEX_DP4A");
+    const char* dp_env = std::getenv("MAYA_DS4_INDEX_DP4A");
+    if (!dp_env) dp_env = std::getenv("DS4_INDEX_DP4A");
     const bool dp4a = dp_env && std::strcmp(dp_env, "1") == 0;
     if (dp4a && (prop.major != 7 || prop.minor != 0)) {
         std::fprintf(stderr, "DP4A test requires sm_70\n");

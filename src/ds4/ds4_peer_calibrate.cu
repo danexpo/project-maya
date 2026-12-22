@@ -8,6 +8,8 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -107,6 +109,28 @@ PeerCalibration calibrate_peer(const int ids[2], const ArGroup& original, const 
     const float sum = left + right;
     unsigned expected = 0;
     std::memcpy(&expected, &sum, sizeof(expected));
+    const bool peer_f16 = [] {
+        const char* e = std::getenv("MAYA_DS4_PEER_AR_F16");
+        if (!e) e = std::getenv("DS4_PEER_AR_F16");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    unsigned expected_peer = expected;
+    if (peer_f16) {
+        // DS4_PEER_AR_F16=1 rounds each rank's operand to IEEE FP16 (RNE) before summing in FP32.
+        auto f16_rne = [](float x) -> float {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, sizeof(u));
+            const uint32_t round_bit = 0x1000u;
+            const uint32_t rem = u & 0x1fffu;
+            uint32_t out = u & ~0x1fffu;
+            if (rem > round_bit || (rem == round_bit && (out & 0x2000u))) out += 0x2000u;
+            float r = 0.0f;
+            std::memcpy(&r, &out, sizeof(r));
+            return r;
+        };
+        const float sum_f16 = f16_rne(left) + f16_rne(right);
+        std::memcpy(&expected_peer, &sum_f16, sizeof(expected_peer));
+    }
     std::vector<double> times[3];
     unsigned sequence[3] = {};
     const int count = ar2 ? 3 : 2;
@@ -131,7 +155,7 @@ PeerCalibration calibrate_peer(const int ids[2], const ArGroup& original, const 
                 else allreduce(r.x, n, mode == 1 ? *ar2 : host, m, seq, r.counter, r.stream);
                 ok = hipGetLastError() == hipSuccess && ok;
                 ok = hipEventRecord(r.end, r.stream) == hipSuccess && ok;
-                check_probe<<<128, 256, 0, r.stream>>>(r.x, n, expected, r.error);
+                check_probe<<<128, 256, 0, r.stream>>>(r.x, n, mode == 2 ? expected_peer : expected, r.error);
                 ok = hipGetLastError() == hipSuccess && ok;
                 ok = hipEventRecord(r.done, r.stream) == hipSuccess && ok;
             }
