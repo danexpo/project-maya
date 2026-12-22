@@ -1285,7 +1285,7 @@ __global__ void __launch_bounds__(kThreads, 4) gate_up_q8_kernel(const Args a, i
 }
 
 template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW, bool PS = false, bool PAIR = false>
-__global__ void __launch_bounds__(kThreads, (NE <= 6 && !PS && (T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S || T == kIQ1_S)) ? 4 : 1) down_kernel(const Args a, int groups) {
+__global__ void __launch_bounds__(kThreads, (NE <= 6 && !PS && (T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S || T == kIQ1_S || T == kIQ3_XXS)) ? 4 : 1) down_kernel(const Args a, int groups) {
 #if DS4_IQ_STRICT_FP
 #pragma clang fp contract(off)
 #endif
@@ -2538,11 +2538,14 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
             return;
         }
     }
-    if constexpr ((T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S || T == kIQ1_S) && NE <= 8 && kDnRW == 2) {
-        if (dn_pair_mode() >= 2 && dn_pair_shape_ok(grid.x, a.n_ff)) {
-            pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
-                       (int) grid.y);
-            return;
+    if constexpr ((T == kIQ2_XXS || T == kIQ2_XS || T == kIQ2_S || T == kIQ1_S || T == kIQ3_XXS) && NE <= 8 &&
+                  kDnRW == 2) {
+        if constexpr (T != kIQ3_XXS) {
+            if (dn_pair_mode() >= 2 && dn_pair_shape_ok(grid.x, a.n_ff)) {
+                pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
+                           (int) grid.y);
+                return;
+            }
         }
         static const int dn_rw = [] {
             const char* e = std::getenv("DS4_IQ_DN_RW");

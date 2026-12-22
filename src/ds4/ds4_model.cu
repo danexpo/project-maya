@@ -15297,6 +15297,34 @@ struct Model::Impl {
                           d.id, two, a, b, tp, (int) di == head_dev ? " + head" : "", dr, d.weights / 1e9, d.experts / 1e9, ev, et,
                           d.caches / 1e9, frs);
             s << line;
+            if (di == 0) {
+                auto env_on = [](const char* k) {
+                    const char* v = std::getenv(k);
+                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+                };
+                std::string dead;
+                auto note_dead = [&](const char* k, const char* why) {
+                    if (!dead.empty()) dead += ", ";
+                    dead += k;
+                    dead += " (";
+                    dead += why;
+                    dead += ")";
+                };
+#if !defined(MAYA_USE_HIP)
+                if (env_on("MAYA_DS4_EXPERT_MMQ")) note_dead("MAYA_DS4_EXPERT_MMQ", "HIP-only");
+                if (env_on("MAYA_DS4_MMQ_IQ2XS")) note_dead("MAYA_DS4_MMQ_IQ2XS", "HIP-only");
+                if (env_on("MAYA_DS4_PROMPT_F16")) note_dead("MAYA_DS4_PROMPT_F16", "HIP-only");
+                if (env_on("DS4_HIP_ATTN_DOT2")) note_dead("DS4_HIP_ATTN_DOT2", "HIP-only");
+                if (env_on("DS4_INDEX_SDOT4")) note_dead("DS4_INDEX_SDOT4", "HIP-only");
+#else
+                if (env_on("MAYA_DS4_GRAPHS")) note_dead("MAYA_DS4_GRAPHS", "CUDA-only");
+                if (env_on("DS4_SMCOPY_IN")) note_dead("DS4_SMCOPY_IN", "CUDA-only");
+                if (env_on("MAYA_DS4_ATTN_V7_PACKED")) note_dead("MAYA_DS4_ATTN_V7_PACKED", "CUDA-only");
+#endif
+                if (gsz > 1 && env_on("MAYA_DS4_ATTN_OL")) note_dead("MAYA_DS4_ATTN_OL", "inactive under TP>1");
+                if (!dead.empty())
+                    std::fprintf(stderr, "ds4: inactive env flags on this backend/layout: %s\n", dead.c_str());
+            }
         }
         int nh = 0;
         size_t hb_ = 0;
@@ -34377,11 +34405,11 @@ struct Model::Impl {
         std::vector<D> dev;
         unsigned d_xseq = 0, mk_seq = 0;
     };
-    static constexpr int kGraphWins = 24;        // the buckets: a conversation's shapes, a shape a phase
-    static constexpr int kGraphReCap = 24;       // a shape's re-captures past which graphs disarm (a bug, not a phase)
+    static constexpr int kGraphWins = 64;        // the buckets: a conversation's shapes, a shape a phase
+    static constexpr int kGraphReCap = 24;       // consecutive re-captures without a replay hit past which graphs disarm
     static constexpr int64_t kGraphFirstPos = 64;   // the first windows: their shapes churn, graphs wait them out
     bool graphs_on = false, graphs_ready = false, graphs_armed = true;
-    int graphs_recaps = 0, graphs_capfails = 0;
+    int graphs_recaps = 0, graphs_consec_recaps = 0, graphs_capfails = 0;
     unsigned graphs_fuse_n = 0;   // (MAYA_DS4_GRAPHS_FUSE, the disarm test hook's counter)
     std::vector<GraphWin> gwins;
     GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
@@ -34457,14 +34485,27 @@ struct Model::Impl {
         mix(spec_win ? 1u : 0u);
         mix((head_fast_greedy || head_defer_gather) ? 1u : 0u);
         mix((!abl_on.empty() && abl_on[(size_t) abl_seq()] != 0) ? 1u : 0u);
+        uint64_t hf_mask = 0;
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
-            if (l.ratio <= 1) continue;   // (a ratio-1 layer's group completes every window)
-            const int64_t n0 = p0 / l.ratio, n1 = (p0 + T) / l.ratio;
-            // the groups the window completes, 0..7 told apart: a T=3 window at an even position completes one
-            // group of a ratio-2 layer, at an odd two - both "a group completed", not the same shape
-            mix((uint64_t) il * 8 + (uint64_t) std::min<int64_t>(n1 - n0, 7));
+            if (il < 64 && host_free(l)) hf_mask |= (1ull << il);
+            if (l.ratio > 1) {
+                const int64_t n0 = p0 / l.ratio, n1 = (p0 + T) / l.ratio;
+                // the groups the window completes, 0..7 told apart: a T=3 window at an even position completes one
+                // group of a ratio-2 layer, at an odd two - both "a group completed", not the same shape
+                mix((uint64_t) il * 8 + (uint64_t) std::min<int64_t>(n1 - n0, 7));
+            }
+            if (l.ix_src) {
+                const int64_t R = std::max<int64_t>(1, l.ratio);
+                const int64_t clen_max = (p0 + T) / R;
+                const bool restrict_ = l.uses_cand && g.cand_blk > 0 && g.cand_topk > 0 &&
+                                       (clen_max + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
+                const int64_t nmax = restrict_ ? (int64_t) g.cand_topk * g.cand_blk : clen_max;
+                const bool seg = nmax >= (int64_t) kTopkSegMin;
+                mix(((uint64_t) il << 2) | (restrict_ ? 2u : 0u) | (seg ? 1u : 0u));
+            }
         }
+        mix(hf_mask);
         return h;
     }
     bool graphs_want(int64_t p0, int T) {
@@ -34492,6 +34533,7 @@ struct Model::Impl {
         graphs_armed = on;
         graphs_win_n = 0;
         graphs_launched = 0;
+        graphs_consec_recaps = 0;
     }
     // the fill's entries against the bucket's: the shape must hold - the same kernels in the same order, each
     // static site's own grid and parameter list unchanged (a shape that moves is a site misjudged static, and the
@@ -35202,16 +35244,18 @@ struct Model::Impl {
                     }
                     ++graphs_launched;
                 }
+                graphs_consec_recaps = 0;
                 return true;
             }
             err.clear();
             if (graphs_debug())   // (the window and the bucket that would not hold it, before anything drops)
                 std::fprintf(stderr, "ds4: graphs refill: the window p0 %lld T %d phase %llx against the bucket "
-                             "T %u phase %llx (seq %u, %d recap%s)\n", (long long) p0, T,
+                             "T %u phase %llx (seq %u, %d recap%s, %d consec)\n", (long long) p0, T,
                              (unsigned long long) ph, w->T, (unsigned long long) w->phase, w->seq,
-                             graphs_recaps, graphs_recaps == 1 ? "" : "s");
+                             graphs_recaps, graphs_recaps == 1 ? "" : "s", graphs_consec_recaps);
             // the shape left the bucket's: the window recaps - restore, capture, audit, promote
             ++graphs_recaps;
+            ++graphs_consec_recaps;
             w_was_recap = true;
             if (graphs_debug())
                 std::fprintf(stderr, "ds4: graphs recap %d: dropping the bucket (seq %u T %u phase %llx), capturing "
@@ -35370,7 +35414,7 @@ struct Model::Impl {
             }
             ++graphs_launched;
         }
-        if (w_was_recap && graphs_recaps > kGraphReCap)
+        if (w_was_recap && graphs_consec_recaps > kGraphReCap)
             disarm("a shape that keeps leaving its buckets");
         return true;
     }

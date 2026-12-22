@@ -686,9 +686,18 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         const float eff_conf = conf_min >= 0.0f ? conf_min : 0.5f;
         if (!dc_win && cum_min < 0) cum_min = dspark_cum_default();
         const int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
+        // On sampled requests (DS4_DSPARK_SAMPLE=1), passing min_n > 0 forces argmax drafting so prompt lookup can
+        // compare against drafts[0]. Only pay that cost when the lookup proposal is long enough to beat DSpark
+        // (MAYA_DS4_LK_SAMPLE_MIN, default 6; 0 restores legacy k > 0). Because k depends only on committed tokens,
+        // sampled verification stays exact.
+        static const int lk_sample_min = [] {
+            const char* e = ds4_env("MAYA_DS4_LK_SAMPLE_MIN");
+            return e != nullptr ? std::max(0, std::atoi(e)) : 6;
+        }();
+        const bool want_lk_min = k > 0 && (temperature <= 0.0f || lk_sample_min == 0 || k >= lk_sample_min);
         const double td = now_ms();
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, eff_conf,
-                     dc_win ? 0.0f : cum_min, k > 0 ? 1 : 0))
+                     dc_win ? 0.0f : cum_min, want_lk_min ? 1 : 0))
             return false;
         if (lk != nullptr) lk->draft_ms = lk->draft_ms > 0.0 ? 0.9 * lk->draft_ms + 0.1 * (now_ms() - td) : now_ms() - td;
         const int made = (int) drafts.size();

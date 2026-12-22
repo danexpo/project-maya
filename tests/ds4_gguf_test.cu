@@ -1798,12 +1798,20 @@ void bench_win(cudaStream_t s) {
     cudaEventCreate(&a);
     cudaEventCreate(&b);
     const int D = 5120;
-    const int types[] = {gg::iq::kIQ2_XXS, gg::iq::kIQ1_S, gg::iq::kIQ2_XS, gg::iq::kIQ2_S};
+    struct WinPair { int tg, td; const char* label; };
+    const WinPair pairs[] = {
+        {gg::iq::kIQ2_XXS, gg::iq::kIQ2_XXS, "IQ2_XXS"},
+        {gg::iq::kIQ1_S, gg::iq::kIQ1_S, "IQ1_S"},
+        {gg::iq::kIQ2_XS, gg::iq::kIQ2_XS, "IQ2_XS"},
+        {gg::iq::kIQ2_S, gg::iq::kIQ2_S, "IQ2_S"},
+        {gg::iq::kIQ3_XXS, gg::iq::kIQ3_XXS, "IQ3_XXS"},
+        {gg::iq::kIQ2_XXS, gg::iq::kIQ3_XXS, "IQ2_XXS->IQ3_XXS"},
+    };
     // Parity check: DS4_IQ_FUSE_Q8=1 vs moe_gate_up + moe_down (under DS4_IQ_Q8K=0) across FF=1024,1280 and T=1..6
-    for (int ty : types) {
+    for (const WinPair& pr : pairs) {
         for (int F : {1024, 1280}) {
             const int n_exp = 16;
-            QExperts E = make_q(D, F, n_exp, ty, ty);
+            QExperts E = make_q(D, F, n_exp, pr.tg, pr.td);
             for (int T : {1, 2, 3, 4, 5, 6}) {
                 const int k = 6;
                 std::mt19937 r2(123 + T * 7 + F);
@@ -1863,7 +1871,7 @@ void bench_win(cudaStream_t s) {
                 w.plan_ptr = dpp; w.plan_w = dpw; w.cpu_part = dcpu; w.cpu_stride = D; w.cpu_flag = dflag;
                 w.x = dx; w.x_stride = D; w.h = dwh; w.part = dpart; w.sh_out = dsh; w.out = dwo; w.out_stride = D;
                 w.lay = E.lay; w.T = T; w.k = k; w.n_embd = D; w.n_ff = F; w.limit = 10.0f;
-                if (!gg::win_experts(w, s)) { std::printf("FAIL win_experts %s F=%d T=%d\n", tn(ty), F, T); ++g_fail; }
+                if (!gg::win_experts(w, s)) { std::printf("FAIL win_experts %s F=%d T=%d\n", pr.label, F, T); ++g_fail; }
                 CU(cudaStreamSynchronize(s));
                 auto got = host(dwo, (size_t) T * D);
                 float max_diff = 0.0f;
@@ -1874,7 +1882,7 @@ void bench_win(cudaStream_t s) {
                     if (std::memcmp(&got[i], &ref[i], 4) != 0) ++ndiff;
                 }
                 if (ndiff != 0) {
-                    std::printf("PARITY %s F=%d T=%d: ndiff=%d/%zu max_diff=%.3e\n", tn(ty), F, T, ndiff, ref.size(), max_diff);
+                    std::printf("PARITY %s F=%d T=%d: ndiff=%d/%zu max_diff=%.3e\n", pr.label, F, T, ndiff, ref.size(), max_diff);
                 }
                 cudaFree(dgp), cudaFree(dgs), cudaFree(dge), cudaFree(dng), cudaFree(dflag), cudaFree(dcpu);
                 cudaFree(dwh), cudaFree(dpart), cudaFree(dwo), cudaFree(dh), cudaFree(dout);
@@ -1886,9 +1894,9 @@ void bench_win(cudaStream_t s) {
     std::printf("win_experts parity sweep done (fail=%d)\n", g_fail);
     // Microbenchmark realistic TP2 win_experts (D=5120, F=1280, 8-copy L2-busting pool)
     const int F = 1280, k = 6;
-    for (int ty : types) {
+    for (const WinPair& pr : pairs) {
         const int n_exp = 28;
-        QExperts E = make_q(D, F, n_exp, ty, ty);
+        QExperts E = make_q(D, F, n_exp, pr.tg, pr.td);
         constexpr int NS = 4;
         uint8_t* big = nullptr;
         CU(cudaMalloc(&big, (size_t) NS * n_exp * E.blob));
@@ -1958,7 +1966,7 @@ void bench_win(cudaStream_t s) {
             CU(cudaEventSynchronize(b));
             float ms = 0; cudaEventElapsedTime(&ms, a, b);
             const double bytes = (double) ngrp * (2.0 * F * E.rb(0) + (double) D * E.rb(2));
-            std::printf("win %-8s T=%d ngrp=%2d F=%d  %7.1f us  %6.0f GB/s\n", tn(ty), T, ngrp, F, ms * 1000.0 / 60.0, bytes / (ms / 60.0 * 1e-3) / 1e9);
+            std::printf("win %-16s T=%d ngrp=%2d F=%d  %7.1f us  %6.0f GB/s\n", pr.label, T, ngrp, F, ms * 1000.0 / 60.0, bytes / (ms / 60.0 * 1e-3) / 1e9);
             for (int c = 0; c < NS; ++c) cudaFree(dpp_s[c]), cudaFree(dgp_s[c]);
             cudaFree(dgs), cudaFree(dge), cudaFree(dng), cudaFree(dflag), cudaFree(dx), cudaFree(dsh);
             cudaFree(dpw), cudaFree(dcpu), cudaFree(dwh), cudaFree(dpart), cudaFree(dwo);
