@@ -8498,6 +8498,19 @@ struct Model::Impl {
                 CK(cudaEventCreateWithFlags(&c.eg_ev[sl], cudaEventDisableTiming));
             }
             if (hands && !hmap(c.hand_ack, (size_t) 2 * 8 * 32, err)) return false;
+#if defined(MAYA_USE_HIP)
+            // Keep auxiliary streams normal-priority and skip c.src_st when back_grp < 0 so ROCm
+            // does not oversubscribe hardware compute queues against DS4_READ_ASSIST helper streams.
+            CK(cudaStreamCreateWithFlags(&c.ar_aux.s2, cudaStreamNonBlocking));
+            for (cudaEvent_t& e : c.ar_aux.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+            CK(cudaStreamCreateWithFlags(&c.ar_s, cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithFlags(&c.ar_aux2.s2, cudaStreamNonBlocking));
+            for (cudaEvent_t& e : c.ar_aux2.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+            if (back_grp >= 0) {
+                CK(cudaStreamCreateWithFlags(&c.src_st, cudaStreamNonBlocking));
+                CK(cudaEventCreateWithFlags(&c.src_done, cudaEventDisableTiming));
+            }
+#else
             int lo_prio = 0, hi_prio = 0;
             (void) cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
             CK(cudaStreamCreateWithPriority(&c.ar_aux.s2, cudaStreamNonBlocking, hi_prio));
@@ -8507,6 +8520,7 @@ struct Model::Impl {
             for (cudaEvent_t& e : c.ar_aux2.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
             CK(cudaStreamCreateWithFlags(&c.src_st, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&c.src_done, cudaEventDisableTiming));
+#endif
             CK(cudaEventCreateWithFlags(&c.ar_go, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&c.ar_done, cudaEventDisableTiming));
             for (cudaEvent_t& e : c.ar_own_free) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
