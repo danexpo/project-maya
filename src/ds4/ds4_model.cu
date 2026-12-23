@@ -1743,6 +1743,20 @@ struct Model::Impl {
         return drain_streams_bounded(
             one, poll_cuda_stream, [this] { wake_aborted_waits(); }, [] {}, deadline, true);
     }
+    // Bounded stream-drain timeout on chunk cancel/abort (default 20s so slow PCIe links finish draining an in-flight
+    // chunk without triggering exit 3; overridable via MAYA_DS4_HALT_DRAIN_S / DS4_HALT_DRAIN_S).
+    static std::chrono::seconds halt_drain_timeout() {
+        static const int secs = []() {
+            const char* e = ds4_env("DS4_HALT_DRAIN_S");
+            if (e && *e) {
+                char* end = nullptr;
+                long v = std::strtol(e, &end, 10);
+                if (end != e && v >= 1 && v <= 300) return (int) v;
+            }
+            return 20;
+        }();
+        return std::chrono::seconds(secs);
+    }
     // a run's early end on device di: the expert reads still in flight land first (they count down items the next run
     // clears), then all device streams are verified idle within a bounded deadline
     bool halt_end(int di, std::string& err) {
@@ -1762,7 +1776,7 @@ struct Model::Impl {
         }
         const cudaStream_t streams[8] = {c.cs, c.hand_st, c.src_st, c.ar_s, c.ar_aux.s2, c.ar_aux2.s2,
                                          devs[(size_t) di].st, devs[(size_t) di].st2};
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto deadline = std::chrono::steady_clock::now() + halt_drain_timeout();
         const bool ok = drain_streams_bounded(
             streams, poll_cuda_stream, [this] { wake_aborted_waits(); },
             [this] {
@@ -34021,13 +34035,13 @@ struct Model::Impl {
         const bool had_prev_dev = cudaGetDevice(&prev_dev) == cudaSuccess;
         if (run_aborted || any_halted || halt_requested || any_cpre || drain_err) {
             bool bounded_drain = run_aborted || any_halted || halt_requested || drain_err;
-            auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            auto drain_deadline = std::chrono::steady_clock::now() + halt_drain_timeout();
             auto on_drain_err = [&]() {
                 if (!drain_err) {
                     drain_err = true;
                     if (!bounded_drain) {
                         bounded_drain = true;
-                        drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                        drain_deadline = std::chrono::steady_clock::now() + halt_drain_timeout();
                     }
                     mark_drain_broken();
                     abort_run_waits();
