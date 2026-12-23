@@ -2,7 +2,9 @@
 
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>
 
-<h1 align="center">Project Maya</h1>
+<h1 align="center">Chinook-ified Maya</h1>
+
+<p align="center"><i>Fork of <a href="https://github.com/mw00/project-maya">Project Maya</a> (by Peasant Smith and contributors) with Volta (V100) and RDNA2 (RX 6000) DeepSeek-V4.1-Flash optimizations</i></p>
 
 <p align="center"><b>GLM-5.3 (744 B), GLM-5.3-Flash (321 B), DeepSeek-V4.1-Flash-1214 and -1017 (748 B), MiniMax-M3.1-Flash (428 B), Hy4-Flash (220 B), Ling-3.2-air (128 B), Mistral 5 Nano (95 B), Inkling 2 Small (594 B), Qwen4-35B-A3B (35 B) and Inkling 2 Mini (26 B) on your own GPU</b><br>
 private and fast · one NVIDIA GPU or up to 16 · AMD, Intel Arc and Windows · chat, pictures, OpenAI- and
