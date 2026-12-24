@@ -352,8 +352,15 @@ public:
     /// sample_multi's.  No drafter rings are seeded (a conversation drafting alone later seeds them as it goes).  While a
     /// slot is in flight nothing else may use the model; the bound conversation stays bound.
     bool pipe_ready() const;
+    bool pipe_spec_ready() const;
     bool pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err);
+    bool pipe_submit_spec(int slot, int seq, const int* tokens, int len, std::string& err);
+    bool pipe_draft(int seq, int y, std::vector<int>& out, std::vector<float>& conf, std::string& err,
+                    float temperature = 0.0f, float top_p = 1.0f, int top_k = 0, float min_p = 0.0f,
+                    uint64_t seed = 0, uint64_t counter = 0);
     bool pipe_complete(int slot, std::string& err);
+    bool pipe_verify(int slot, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
+                     uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
     // (layers on the CPU lane) the expert cache's tick is due; pipe_tick runs it - with no pipelined step in flight
     bool pipe_tick_due() const;
     void pipe_tick();

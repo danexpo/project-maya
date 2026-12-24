@@ -3273,12 +3273,81 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             int slot = 0;
             std::vector<Act*> acts;
             std::vector<char> closing;
+            bool spec = false;
+            bool tried = false;
+            std::vector<int> drafts;
+            std::vector<float> confs;
+            double t0 = 0.0;
         };
         std::deque<PipeGroup> pipe_q;   // in flight, oldest first (two at most)
         const int pipe_min = std::max(2, env_count("MAYA_DS4_PIPE_MIN", 4));
         const auto pipe_put = [&](const std::vector<Act*>& grp) -> bool {
             PipeGroup pg;
             pg.slot = pipe_q.empty() ? 0 : pipe_q.back().slot ^ 1;
+            pg.t0 = now_ms();
+            if (grp.size() == 1 && m.pipe_spec_ready()) {
+                Act& a = *grp[0];
+                const bool cl = close_think(a);
+                int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                if (cl) room = 1;
+                else if (a.in_think)
+                    room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
+                const bool want_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && room > 1;
+                if (want_spec) {
+                    pg.closing.push_back(cl ? 1 : 0);
+                    bool ok = true;
+                    if (!a.cool) {
+                        pg.tried = true;
+                        penalties(a.r);
+                        const auto ch = draft_chain(a.r, a.counter);
+                        ok = m.pipe_draft(a.seq, a.tok, pg.drafts, pg.confs, err, ch.temperature, ch.top_p, ch.top_k,
+                                          ch.min_p, ch.seed, ch.counter);
+                        if (ok && !pg.drafts.empty()) {
+                            const float raw_cmin = a.r.conf >= 0 ? a.r.conf : conf_min;
+                            if (dc != nullptr && a.r.cum < 0) {
+                                const float cmin = raw_cmin >= 0.0f ? raw_cmin : 0.05f;
+                                int nd = 0;
+                                while (nd < (int) pg.drafts.size() && nd < room - 1 &&
+                                       nd < maya::spec::DraftPolicy::kMaxT - 1 && pg.confs[(size_t) nd] >= cmin)
+                                    ++nd;
+                                std::vector<double> qv((size_t) nd);
+                                dc->alone.chain(pg.confs.data(), nd, qv.data());
+                                dc->alone.set_context(m.seq_pos(a.seq));
+                                const double* pq[1] = {qv.data()};
+                                int plen[1] = {nd}, pcap[1] = {room}, prow[1] = {1};
+                                dc->alone.plan(pq, plen, pcap, 1, m.verify_max(), 0, 0.0, prow);
+                                pg.drafts.resize((size_t) std::max(0, prow[0] - 1));
+                            } else {
+                                const float cmin = raw_cmin >= 0.0f ? raw_cmin : 0.5f;
+                                const float cum_min = a.r.cum >= 0 ? a.r.cum : dspark_cum_default();
+                                int keep = 0;
+                                float cum = 1.0f;
+                                while (keep < (int) pg.drafts.size() && keep < room - 1 &&
+                                       pg.confs[(size_t) keep] >= cmin && (cum *= pg.confs[(size_t) keep]) >= cum_min)
+                                    ++keep;
+                                pg.drafts.resize((size_t) keep);
+                            }
+                        }
+                    }
+                    std::vector<int> rows;
+                    rows.reserve(1 + pg.drafts.size());
+                    rows.push_back(a.tok);
+                    rows.insert(rows.end(), pg.drafts.begin(), pg.drafts.end());
+                    if (ok) ok = m.pipe_submit_spec(pg.slot, a.seq, rows.data(), (int) rows.size(), err);
+                    if (!ok) {
+                        std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                        fault_why = err;
+                        a.finish = "cancel";
+                        a.done = true;
+                        return false;
+                    }
+                    a.inflight = true;
+                    pg.spec = true;
+                    pg.acts = grp;
+                    pipe_q.push_back(std::move(pg));
+                    return true;
+                }
+            }
             std::vector<int> sv, tv;
             for (Act* a : grp) {
                 sv.push_back(a->seq);
@@ -3306,6 +3375,38 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (!ok) {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 fault_why = err;
+            }
+            if (pg.spec && pg.acts.size() == 1) {
+                Act& a = *pg.acts[0];
+                a.inflight = false;
+                if (!ok) {
+                    a.finish = "cancel";
+                    a.done = true;
+                    return;
+                }
+                penalties(a.r);
+                m.set_logprobs(a.r.logprobs, pg.closing[0] ? a.r.think_end : -1);
+                int acc = 0, next = -1;
+                if (!m.pipe_verify(pg.slot, pg.drafts, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
+                                   a.counter, acc, next, err)) {
+                    std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                    fault_why = err;
+                    a.finish = "cancel";
+                    a.done = true;
+                    return;
+                }
+                if (dc != nullptr && !pg.drafts.empty())
+                    dc->alone.observe_drafts(pg.confs.data(), (int) pg.drafts.size(), acc);
+                a.counter += (unsigned long long) acc + 1;
+                a.d_off += (long long) pg.drafts.size();
+                a.d_acc += acc;
+                a.cool = pg.tried && pg.drafts.empty();
+                a.got.assign(pg.drafts.begin(), pg.drafts.begin() + acc);
+                a.got.push_back(next);
+                if (pg.closing[0]) a.got.back() = a.r.think_end;
+                std::reverse(a.got.begin(), a.got.end());
+                next_tok(a);
+                return;
             }
             bool sample_failed = false;
             for (size_t i = 0; i < pg.acts.size(); ++i) {
