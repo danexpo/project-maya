@@ -23792,17 +23792,34 @@ struct Model::Impl {
         std::vector<Ent> ents, hents;
         std::vector<std::pair<int, int>> hpicks;   // (expert, t * kPicks + i), the helper's
         unsigned idle_spins = 0;
+        std::array<unsigned, kRing> done_seq{};
         while (!quit.load(std::memory_order_relaxed)) {
             if (deep) gate_seen = gate.epoch();   // (before the look at the ring: a poke after it ends the sleep at once)
-            Req& r = reqs[next % kRing];
             if (rh_lead) {
                 // (a helper in another engine, rh_direct: no GPU waits for this thread, so after a sleep the ring can be a
                 //  whole turn ahead - request `next` is gone from its slot, which holds a later one; a request a GPU does
                 //  wait for is never passed (its GPU publishes nothing after it), so the slot's own request is the next)
-                const unsigned cur = *(volatile unsigned*) &r.seq;
+                const unsigned cur = *(volatile unsigned*) &reqs[next % kRing].seq;
                 if ((int) (cur - next) > 0 && (cur - next) % (unsigned) kRing == 0u) next = cur;
             }
-            if (*(volatile unsigned*) &r.seq != next) {
+            unsigned cur_seq = 0;
+            if (*(volatile unsigned*) &reqs[next % kRing].seq == next && done_seq[next % kRing] != next) {
+                cur_seq = next;
+            } else {
+                // Out-of-order ready-slot scan across pipeline stages: Group 0's next pipelined step can publish
+                // before Group 1 reaches `next`; answer any ready slot in [next, next + kScan) immediately while
+                // advancing `lane_done` contiguously as `next` completes.
+                constexpr unsigned kScan = 96;
+                for (unsigned off = 1; off < kScan; ++off) {
+                    const unsigned cand = next + off;
+                    if (done_seq[cand % kRing] == cand) continue;
+                    if (*(volatile unsigned*) &reqs[cand % kRing].seq == cand) {
+                        cur_seq = cand;
+                        break;
+                    }
+                }
+            }
+            if (cur_seq == 0) {
                 cpu_relax();
                 if ((++idle_spins & 0xffu) != 0) continue;
                 const auto quiet = std::chrono::steady_clock::now() - last;
@@ -23826,8 +23843,9 @@ struct Model::Impl {
             idle_spins = 0;
             deep = false;
             std::atomic_thread_fence(std::memory_order_acquire);
-            const int li = layer_of[next % kRing].load(std::memory_order_acquire);
-            Resp& rp = resps[next % kRing];
+            Req& r = reqs[cur_seq % kRing];
+            const int li = layer_of[cur_seq % kRing].load(std::memory_order_acquire);
+            Resp& rp = resps[cur_seq % kRing];
             const int T = std::max(1, std::min(kWin, r.T));
             for (int t = 0; t < T; ++t) rp.cpu[t] = 0, rp.pmask[t] = 0;
             if (li >= 0 && li < (int) L.size()) {
@@ -23835,7 +23853,7 @@ struct Model::Impl {
                 uint32_t* pr = prof.data() + (size_t) li * g.n_exp;
                 ents.clear();
                 // lookahead: the guesses made for this layer (when they are for this request), counted on decode
-                const uint8_t* fl = T == 1 && !ahead_for.empty() && ahead_for[(size_t) li] == next
+                const uint8_t* fl = T == 1 && !ahead_for.empty() && ahead_for[(size_t) li] == cur_seq
                                         ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
                 // the window's CPU-lane picks by expert (up to 8 tokens an entry), their weights by entry row
                 float wv[kWin * kPicks];
@@ -23953,14 +23971,14 @@ struct Model::Impl {
                         st.ahead_rank_hit[rk[e] - 1] += hit;
                     }
                 }
-                if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, next, T);
+                if (ahead_mode > 0 && !ahead_for.empty()) ahead_ask(li, r, cur_seq, T);
                 // the PCIe lane (a decoded token on a layer that streams): the picks it takes leave the CPU lane's, their
                 // copies start now (lane_take)
                 const int lc = T == 1 ? lane_class(li) : (ln_win && T <= kWin) ? lane_win_class(li) : -1;
                 LaneTake lt;
                 if (lc >= 0) {
-                    if (T == 1) lane_take(l, ln_cls[(size_t) lc], picks, lt, next, r.ids);
-                    else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
+                    if (T == 1) lane_take(l, ln_cls[(size_t) lc], picks, lt, cur_seq, r.ids);
+                    else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, cur_seq, r.ids, T);
                 }
                 std::sort(picks.begin(), picks.end());
                 for (size_t a = 0; a < picks.size();) {
@@ -23983,7 +24001,7 @@ struct Model::Impl {
                 // only now get the others' time to come in from the SSD (their slots, so the sums, stay the same)
                 int ord[kWin * kPicks];
                 const int* po = nullptr;
-                if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == next && ents.size() > 1 &&
+                if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == cur_seq && ents.size() > 1 &&
                     ents.size() <= (size_t) (kWin * kPicks)) {
                     const uint8_t* fa = ahead_fl.data() + (size_t) li * 1024;
                     int n = 0, n_early = 0;
@@ -24018,7 +24036,7 @@ struct Model::Impl {
                     if (own) {
                         const int nm = l.nm > 1 ? l.nm : 1;
                         for (int m = 0; m < nm; ++m) {
-                            float* pk_rows = lane_pick_member(next, m);
+                            float* pk_rows = lane_pick_member(cur_seq, m);
                             for (int sl = 0; sl < nslots; ++sl) {
                                 const int t = tok_of[sl], i = pick_of[sl];
                                 std::memcpy(pk_rows + ((size_t) t * kPicks + (size_t) i) * D,
@@ -24049,13 +24067,16 @@ struct Model::Impl {
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
                 if (hon) {
                     std::sort(hpicks.begin(), hpicks.end());
-                    helper_answer(l, r, rp, next, T, hpicks, hents);
+                    helper_answer(l, r, rp, cur_seq, T, hpicks, hents);
                 }
             }
             std::atomic_thread_fence(std::memory_order_release);
-            *(volatile unsigned*) &rp.seq = next;
-            *(volatile unsigned*) lane_done = next;
-            ++next;
+            *(volatile unsigned*) &rp.seq = cur_seq;
+            done_seq[cur_seq % kRing] = cur_seq;
+            while (done_seq[next % kRing] == next) {
+                *(volatile unsigned*) lane_done = next;
+                ++next;
+            }
             last = std::chrono::steady_clock::now();
         }
     }
@@ -38438,8 +38459,12 @@ struct Model::Impl {
         float* logits = nullptr;                  // on the head's GPU
         std::vector<uint8_t*> bounce;             // [device]
         std::vector<cudaEvent_t> ev_out;          // [device]
+        std::vector<uint8_t*> hand;               // [device] host-mapped inter-group handoff (par / TP)
+        std::vector<unsigned*> hand_flag;         // [device] host-mapped handoff flag
         std::vector<uint8_t*> h_ckv, h_ik;        // [source]
         std::vector<cudaEvent_t> ev_ckv, ev_ik;   // [source]
+        std::vector<uint8_t*> x_stage;            // [source] host-mapped cross-group ckv/ik staging (par / TP)
+        std::vector<unsigned*> x_flag;            // [source] host-mapped cross-group flag
         cudaEvent_t ev_head = nullptr;            // its step's head, on the head's stream
         std::vector<int> seqs;                    // its step's rows' conversations, a row each
         bool live = false;
@@ -38460,24 +38485,19 @@ struct Model::Impl {
         return on;
     }
     bool pipe_ready() const {
-        if (!pipe_setting() || sqs.empty() || par || lend_broken || is_drain_broken() || groups.size() < 2 ||
+        if (!pipe_setting() || sqs.empty() || lend_broken || is_drain_broken() || groups.size() < 2 ||
             helper_n > 0 || dump_h != nullptr || dump_d != nullptr)
             return false;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) return false;
 #endif
-        // layers with experts on the CPU lane: all on one GPU, whose stream then publishes both groups' requests in
-        // the order the service thread answers them (one GPU's requests waiting behind the other's would stall it)
-        int lane_dev = -1, lane_n = 0;
+        int lane_n = 0;
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
-            if (l.nm != 1 || away(il)) return false;
-            if (host_free(l)) continue;
-            if (lane_dev >= 0 && l.dev != lane_dev) return false;
-            lane_dev = l.dev;
-            ++lane_n;
+            if (away(il)) return false;
+            if (!host_free(l)) ++lane_n;
         }
-        return 2 * lane_n < kRing;
+        return 2 * lane_n < kRing / 2;
     }
     // (some layers on the CPU lane) the expert cache's tick (cache_tick: swaps, heat, the lane's hits) is due - it
     // moves experts the steps in flight may read, so it runs with none in flight (pipe_tick)
@@ -38498,15 +38518,26 @@ struct Model::Impl {
         a.logits = hd.logits;
         a.bounce.assign(devs.size(), nullptr);
         a.ev_out.assign(devs.size(), nullptr);
+        a.hand.assign(devs.size(), nullptr);
+        a.hand_flag.assign(devs.size(), nullptr);
         b.bounce.assign(devs.size(), nullptr);
         b.ev_out.assign(devs.size(), nullptr);
+        b.hand.assign(devs.size(), nullptr);
+        b.hand_flag.assign(devs.size(), nullptr);
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
             a.bounce[di] = d.bounce;
             a.ev_out[di] = d.ev_out;
+            a.hand[di] = d.hand;
+            a.hand_flag[di] = d.hand_flag;
             cudaSetDevice(d.id);
             if (d.bounce != nullptr && !halloc(b.bounce[di], bounce_bytes(), err)) return false;
             if (d.ev_out != nullptr) CK(cudaEventCreateWithFlags(&b.ev_out[di], cudaEventDisableTiming));
+            if (d.hand != nullptr && !hmap(b.hand[di], bounce_bytes(), err)) return false;
+            if (d.hand_flag != nullptr) {
+                if (!hmap(b.hand_flag[di], 32, err)) return false;
+                std::memset(b.hand_flag[di], 0, 32 * sizeof(unsigned));
+            }
         }
         const size_t ns = srcs.size();
         for (PipeSlot* p : {&a, &b}) {
@@ -38514,6 +38545,8 @@ struct Model::Impl {
             p->h_ik.assign(ns, nullptr);
             p->ev_ckv.assign(ns, nullptr);
             p->ev_ik.assign(ns, nullptr);
+            p->x_stage.assign(ns, nullptr);
+            p->x_flag.assign(ns, nullptr);
         }
         for (size_t j = 0; j < ns; ++j) {
             Src& s = srcs[j];
@@ -38521,15 +38554,22 @@ struct Model::Impl {
             a.h_ik[j] = s.h_ik;
             a.ev_ckv[j] = s.ev_ckv;
             a.ev_ik[j] = s.ev_ik;
+            a.x_stage[j] = s.x_stage;
+            a.x_flag[j] = s.x_flag;
             if (s.h_ckv != nullptr && !halloc(b.h_ckv[j], (size_t) kWin * ckv_rb(), err)) return false;
             if (s.h_ik != nullptr && !halloc(b.h_ik[j], (size_t) kWin * ik_rb(), err)) return false;
+            if (s.x_stage != nullptr) {
+                if (!hmap(b.x_stage[j], x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(b.x_flag[j], 32, err))
+                    return false;
+                std::memset(b.x_flag[j], 0, 32 * sizeof(unsigned));
+            }
             CK(cudaSetDevice(devs[(size_t) L[(size_t) s.layer].dev].id));   // (the source layer's GPU records them)
             if (s.ev_ckv != nullptr) CK(cudaEventCreateWithFlags(&b.ev_ckv[j], cudaEventDisableTiming));
             if (s.ev_ik != nullptr) CK(cudaEventCreateWithFlags(&b.ev_ik[j], cudaEventDisableTiming));
         }
         const int cols = (pk.eg_ngram - 1) * pk.eg_heads;
-        if (!halloc(b.h_emb, (size_t) kWin * g.dim, err) ||
-            !halloc(b.h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
+        if (!hmap(b.h_emb, (size_t) kWin * g.dim, err) ||
+            !hmap(b.h_eg, (size_t) std::max(1, pk.eg_layers) * eg_cap * cols * (pk.eg_hd + pk.eg_hd / 32) + 64, err))
             return false;
         cudaSetDevice(hd.id);
         if (!dalloc(hd, b.logits, (size_t) kWin * g.vocab, err) || !dalloc(hd, pipe_tok, 1, err) ||
@@ -38538,8 +38578,9 @@ struct Model::Impl {
         CK(cudaStreamCreateWithFlags(&pipe_st, cudaStreamNonBlocking));
         for (PipeSlot& p : pslot) CK(cudaEventCreateWithFlags(&p.ev_head, cudaEventDisableTiming));
         pipe_made = true;
-        std::fprintf(stderr, "ds4: pipelined decode (MAYA_DS4_PIPE): two steps in flight across the split's %zu GPUs\n",
-                     groups.size());
+        std::fprintf(stderr,
+                     "ds4: pipelined decode (MAYA_DS4_PIPE): two steps in flight across %zu stages (%s, %zu GPUs)\n",
+                     groups.size(), par ? "par/TP" : "serial", devs.size());
         return true;
     }
     // the model's staging buffers: slot s's
@@ -38551,12 +38592,16 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             devs[di].bounce = p.bounce[di];
             devs[di].ev_out = p.ev_out[di];
+            devs[di].hand = p.hand[di];
+            devs[di].hand_flag = p.hand_flag[di];
         }
         for (size_t j = 0; j < srcs.size(); ++j) {
             srcs[j].h_ckv = p.h_ckv[j];
             srcs[j].h_ik = p.h_ik[j];
             srcs[j].ev_ckv = p.ev_ckv[j];
             srcs[j].ev_ik = p.ev_ik[j];
+            srcs[j].x_stage = p.x_stage[j];
+            srcs[j].x_flag = p.x_flag[j];
         }
     }
     // one token into each of n conversations in slot s's step, queued behind the other slot's without waiting for it
@@ -38635,7 +38680,12 @@ struct Model::Impl {
         logits_all = false;
         spec_win = false;
         const double tl = now_ms();
-        bool ok = forward_serial(0, T, err);
+        const bool saved_fg = head_fast_greedy, saved_dg = head_defer_gather;
+        head_fast_greedy = false;
+        head_defer_gather = false;
+        bool ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+        head_fast_greedy = saved_fg;
+        head_defer_gather = saved_dg;
         st.layer_ms += now_ms() - tl;
         for (auto& b : eg_win)
             if (b->live) eg_finish(*b);
