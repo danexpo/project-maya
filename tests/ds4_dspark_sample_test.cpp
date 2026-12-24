@@ -356,6 +356,126 @@ void check_record() {
     std::printf("  %-52s ok\n", "the multi-draft record");
 }
 
+// Joint block verification (Sun et al., ICLR 2025): host mirror of sampler_block_verify_kernel.
+void check_block_verify(Rng& rng) {
+    // 1. Exhaustive exact enumeration over a 3-token Markov chain (kV=3, n=3) proving < 1e-12 joint error
+    //    AND strictly higher expected committed tokens than token-wise verification.
+    constexpr int BV = 3, BN = 3;
+    Chain tgt, drf;
+    tgt.t.resize(BV);
+    drf.t.resize(BV);
+    for (int s = 0; s < BV; ++s) {
+        tgt.t[(size_t) s] = rand_logits(BV, 1.8f, rng);
+        drf.t[(size_t) s] = rand_logits(BV, 1.8f, rng);
+    }
+    const int prev0 = 0;
+    // Exact target joint distribution of the first 3 emitted tokens (x0, x1, x2)
+    double exact_joint[BV][BV][BV] = {};
+    for (int x0 = 0; x0 < BV; ++x0) {
+        const Kept p0 = tgt.row(prev0, 1.0f, 0, 1.0f, 0.0f);
+        const Kept p1 = tgt.row(x0, 1.0f, 0, 1.0f, 0.0f);
+        for (int x1 = 0; x1 < BV; ++x1) {
+            const Kept p2 = tgt.row(x1, 1.0f, 0, 1.0f, 0.0f);
+            for (int x2 = 0; x2 < BV; ++x2)
+                exact_joint[x0][x1][x2] = prob_of(p0, x0) * prob_of(p1, x1) * prob_of(p2, x2);
+        }
+    }
+    // Exact distribution of the first 3 tokens when round 1 uses joint block verification (n=3)
+    // and any remaining tokens up to length 3 are completed from the exact target chain.
+    double block_joint[BV][BV][BV] = {};
+    double e_tok_block = 0.0, e_tok_wise = 0.0;
+    const Kept q0 = drf.row(prev0, 1.0f, 0, 1.0f, 0.0f);
+    const Kept p0 = tgt.row(prev0, 1.0f, 0, 1.0f, 0.0f);
+    for (int d0 = 0; d0 < BV; ++d0) {
+        const Kept q1 = drf.row(d0, 1.0f, 0, 1.0f, 0.0f);
+        const Kept p1 = tgt.row(d0, 1.0f, 0, 1.0f, 0.0f);
+        for (int d1 = 0; d1 < BV; ++d1) {
+            const Kept q2 = drf.row(d1, 1.0f, 0, 1.0f, 0.0f);
+            const Kept p2 = tgt.row(d1, 1.0f, 0, 1.0f, 0.0f);
+            for (int d2 = 0; d2 < BV; ++d2) {
+                const double wq = prob_of(q0, d0) * prob_of(q1, d1) * prob_of(q2, d2);
+                const Kept ps[BN] = {p0, p1, p2};
+                const Kept qs[BN] = {q0, q1, q2};
+                const int ds[BN] = {d0, d1, d2};
+                double r[BN + 1];
+                r[0] = 1.0;
+                for (int i = 0; i < BN; ++i)
+                    r[i + 1] = std::min(1.0, r[i] * (prob_of(ps[i], ds[i]) / prob_of(qs[i], ds[i])));
+                // Token-wise expected tokens for this draft sequence:
+                const double a0 = std::min(1.0, prob_of(p0, d0) / prob_of(q0, d0));
+                const double a1 = std::min(1.0, prob_of(p1, d1) / prob_of(q1, d1));
+                const double a2 = std::min(1.0, prob_of(p2, d2) / prob_of(q2, d2));
+                e_tok_wise += wq * (1.0 + a0 + a0 * a1 + a0 * a1 * a2);
+
+                // Backward block probabilities P(m = i | d0, d1, d2)
+                double pm[BN + 1] = {};
+                double rem = 1.0;
+                for (int i = BN; i >= 1; --i) {
+                    double hi = 0.0;
+                    if (i == BN) {
+                        hi = r[BN];
+                    } else {
+                        double z = 0.0;
+                        for (int x = 0; x < BV; ++x) z += std::max(0.0, r[i] * prob_of(ps[i], x) - prob_of(qs[i], x));
+                        const double denom = z + (1.0 - r[i]);
+                        hi = (denom > 0.0 && z > 0.0) ? (z / denom) : 0.0;
+                    }
+                    pm[i] = rem * hi;
+                    rem *= (1.0 - hi);
+                }
+                pm[0] = rem;
+                for (int m = 0; m <= BN; ++m) e_tok_block += wq * pm[m] * (double) (m + 1);
+
+                // Accumulate exact 3-token marginal for each outcome m = 0..3
+                // m = 3: emitted (d0, d1, d2, bonus) -> first 3 are (d0, d1, d2)
+                block_joint[d0][d1][d2] += wq * pm[3];
+                // m = 2: emitted (d0, d1, y2)
+                {
+                    double z = 0.0, res[BV] = {};
+                    for (int x = 0; x < BV; ++x) z += res[x] = std::max(0.0, r[2] * prob_of(p2, x) - prob_of(q2, x));
+                    if (z > 0.0)
+                        for (int y2 = 0; y2 < BV; ++y2) block_joint[d0][d1][y2] += wq * pm[2] * (res[y2] / z);
+                }
+                // m = 1: emitted (d0, y1), then y2 ~ p(.|y1)
+                {
+                    double z = 0.0, res[BV] = {};
+                    for (int x = 0; x < BV; ++x) z += res[x] = std::max(0.0, r[1] * prob_of(p1, x) - prob_of(q1, x));
+                    if (z > 0.0)
+                        for (int y1 = 0; y1 < BV; ++y1) {
+                            const Kept p2y = tgt.row(y1, 1.0f, 0, 1.0f, 0.0f);
+                            for (int y2 = 0; y2 < BV; ++y2)
+                                block_joint[d0][y1][y2] += wq * pm[1] * (res[y1] / z) * prob_of(p2y, y2);
+                        }
+                }
+                // m = 0: emitted (y0), then y1 ~ p(.|y0), y2 ~ p(.|y1)
+                {
+                    double z = 0.0, res[BV] = {};
+                    for (int x = 0; x < BV; ++x) z += res[x] = std::max(0.0, prob_of(p0, x) - prob_of(q0, x));
+                    if (z > 0.0)
+                        for (int y0 = 0; y0 < BV; ++y0) {
+                            const Kept p1y = tgt.row(y0, 1.0f, 0, 1.0f, 0.0f);
+                            for (int y1 = 0; y1 < BV; ++y1) {
+                                const Kept p2y = tgt.row(y1, 1.0f, 0, 1.0f, 0.0f);
+                                for (int y2 = 0; y2 < BV; ++y2)
+                                    block_joint[y0][y1][y2] +=
+                                        wq * pm[0] * (res[y0] / z) * prob_of(p1y, y1) * prob_of(p2y, y2);
+                            }
+                        }
+                }
+            }
+        }
+    }
+    double max_err = 0.0;
+    for (int a = 0; a < BV; ++a)
+        for (int b = 0; b < BV; ++b)
+            for (int c = 0; c < BV; ++c) max_err = std::max(max_err, std::fabs(block_joint[a][b][c] - exact_joint[a][b][c]));
+    CHECK(max_err < 1e-12, "joint block verify 3-token exact law error %.3e", max_err);
+    CHECK(e_tok_block >= e_tok_wise + 1e-6, "joint block verify E[tok]=%.6f should beat token-wise %.6f", e_tok_block,
+          e_tok_wise);
+    std::printf("  %-52s ok (max_err=%.2e, E[tok] %.4f vs %.4f)\n", "joint block verify (exact 3-token law)", max_err,
+                e_tok_block, e_tok_wise);
+}
+
 }  // namespace
 
 int main() {
@@ -411,6 +531,8 @@ int main() {
     check_round("the drafter's argmax as q (points)", 1.0f, 1.0f, 1.0f, true, 80000, rng);
     std::printf("the record\n");
     check_record();
+    std::printf("joint block verification (Sun et al., ICLR 2025)\n");
+    check_block_verify(rng);
     if (g_fail != 0) {
         std::printf("ds4_dspark_sample_test: %d FAILED\n", g_fail);
         return 1;

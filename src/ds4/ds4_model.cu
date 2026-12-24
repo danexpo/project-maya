@@ -2170,6 +2170,7 @@ struct Model::Impl {
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
     // checks it is its own)
     maya::kernels::SpecList* d_specq = nullptr;
+    maya::kernels::SpecList* d_specp = nullptr;   // scratch for joint block verification (DS4_BLOCK_VERIFY=1)
     // DS4_DSPARK_SAMPLE=1 with --parallel (draft_multi): the q of each sampled conversation's drafts - a block of
     // g.d_block kept lists a conversation (d_mq[seq * d_block + i] is draft i's), on the head device.  They wait there
     // for the conversation's verify, which copies them to where its rows are; mq_rec says whose they are (ds4_draft_q.hpp)
@@ -7010,7 +7011,8 @@ struct Model::Impl {
             if (sample_drafts && g.n_mtp > 0 && (int) di == head_dev &&
                 !dalloc(d, d_mq, (size_t) std::max(1, o.seqs) * (size_t) g.d_block, err))   // (--parallel's sampled drafts' q)
                 return false;
-            if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
+            if (spec_bufs() && (int) di == head_dev &&
+                (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err) || !dalloc(d, d_specp, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
@@ -16024,8 +16026,38 @@ struct Model::Impl {
         int max_gsz = 1;
         for (const Group& G : groups) max_gsz = std::max(max_gsz, G.arb.nm);
         if (max_gsz > 1 && env_on("DS4_ATTN_OL")) note_dead("DS4_ATTN_OL", "inactive under TP>1");
+        if (read_split_requested && !read_split_why.empty()) note_dead("DS4_READ_SPLIT", read_split_why.c_str());
+        if (env_on("DS4_READ_ASSIST") && !rs_on && !rs_why.empty()) note_dead("DS4_READ_ASSIST", rs_why.c_str());
         if (!dead.empty())
             std::fprintf(stderr, "ds4: inactive env flags on this backend/layout: %s\n", dead.c_str());
+
+        // Effective-feature manifest and strict-lossless audit.
+        std::string non_exact;
+        auto note_ne = [&](const char* what) {
+            if (!non_exact.empty()) non_exact += ", ";
+            non_exact += what;
+        };
+        if (route_prior > 0.0f) note_ne("DS4_ROUTE_PRIOR>0");
+#if defined(MAYA_USE_HIP)
+        if (env_on("DS4_PROMPT_F16")) note_ne("DS4_PROMPT_F16");
+#endif
+        if (env_on("DS4_MOE_LATE_PART")) note_ne("DS4_MOE_LATE_PART");
+        if (fly_cfg().window > 0) note_ne("DS4_FLY_WINDOW>0");
+        if (env_on("DS4_PEER_AR_F16")) note_ne("DS4_PEER_AR_F16");
+        if (const char* ar2 = ds4_env("DS4_AR2"); ar2 != nullptr && std::atoi(ar2) == 2) note_ne("DS4_AR2=2");
+        const char* be =
+#if defined(MAYA_USE_HIP)
+            "hip";
+#else
+            "cuda";
+#endif
+        std::fprintf(stderr,
+                     "ds4: manifest: backend=%s gpus=%zu groups=%zu tp=%d(req=%d) seqs=%d dspark=%d(sample=%d) "
+                     "graphs=%d tree_spec=%d read_split=%s read_assist=%d%s%s\n",
+                     be, devs.size(), groups.size(), max_gsz, o.tp, o.seqs, g.n_mtp > 0 ? 1 : 0,
+                     sample_drafts ? 1 : 0, graphs_on ? 1 : 0, tree_spec_on() ? 1 : 0,
+                     read_split_requested && read_split_why.empty() ? "armed" : "off", rs_on ? 1 : 0,
+                     non_exact.empty() ? " exact=strict" : " non_exact=[", non_exact.empty() ? "" : (non_exact + "]").c_str());
     }
     std::string describe() const {
         std::ostringstream s;
@@ -27146,16 +27178,31 @@ struct Model::Impl {
             sp.counter = counter;
             sp.logit_bias = cur_bias;
             int h = 0;
-            const int* hr = pen_rows(p0 + 1, n, sp, h);
-            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
-            if (!peer_ok()) return false;
-            CK(cudaStreamSynchronize(hd.st));
-            while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
-            next = m < n ? h_idx[m]
-                         : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
-                                      p0 + 1 + n);
+            static const bool block_verify_on = [] {
+                const char* e = ds4_env("DS4_BLOCK_VERIFY");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
+            if (block_verify_on && d_specp != nullptr && fly_cfg().window <= 0 && n > 0) {
+                const int* hr = pen_rows(p0 + 1, n + 1, sp, h);
+                maya::kernels::sample_verify_block(hd.logits, n, V, sp, d_specq, d_ints + 32, d_specp, d_ints + 16,
+                                                   hd.st, hr, h);
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, 2 * sizeof(int), cudaMemcpyDeviceToHost, hd.st));
+                if (!peer_ok()) return false;
+                CK(cudaStreamSynchronize(hd.st));
+                m = h_idx[0];
+                next = h_idx[1];
+            } else {
+                const int* hr = pen_rows(p0 + 1, n, sp, h);
+                maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                if (!peer_ok()) return false;
+                CK(cudaStreamSynchronize(hd.st));
+                while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+                if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
+                next = m < n ? h_idx[m]
+                             : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
+                                          p0 + 1 + n);
+            }
         }
         if (lp_k >= 0) {   // (each kept token's row - the drafts', then next's - before the window is undone)
             for (int i = 0; i < m; ++i) tk[i] = drafts[(size_t) i];
@@ -29412,7 +29459,8 @@ struct Model::Impl {
 #else
             c.ev_bounds != nullptr;
 #endif
-        if (c.flow && pump_wait)
+        if (c.flow && pump_wait) {
+            c.at.store("layer: waiting for bounds", std::memory_order_relaxed);
             while ((use_ev_bounds ? cudaEventQuery(c.ev_bounds) : cudaStreamQuery(s)) == cudaErrorNotReady) {
                 if (chunk_sig.is_aborted()) {
                     err = "chunk run aborted";
@@ -29421,9 +29469,12 @@ struct Model::Impl {
                 if (!flow_pump(c, err)) return false;
                 std::this_thread::yield();
             }
+        }
         if (!c.flow && S.spec(wp.k) && !copy_ahead(d, c, S, l.dev, err)) return false;
+        c.at.store("layer: syncing bounds", std::memory_order_relaxed);
         if (use_ev_bounds) CK(cudaEventSynchronize(c.ev_bounds));
         else CK(cudaStreamSynchronize(s));
+        c.at.store("putting the chunk's layers on its streams", std::memory_order_relaxed);
         if (chunk_sig.is_aborted()) {
             err = "chunk run aborted";
             return false;
@@ -29514,6 +29565,7 @@ struct Model::Impl {
             }
         }
         if (c.flow) {
+            c.at.store("layer: flow_layer", std::memory_order_relaxed);
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err, rhp ? &rh_vt : nullptr) ||
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err)) ||
                 (hp_ran && !hp_join(*stage, d, c, T, err)))
@@ -29524,7 +29576,9 @@ struct Model::Impl {
                 c.sh_tr[7] = L0.il;
             }
             const bool rs_had = c.sh_job;
+            c.at.store("layer: read_assist", std::memory_order_relaxed);
             if (!rs_take(d, c, err)) return false;   // (DS4_READ_ASSIST: the other GPU's sum added)
+            c.at.store("putting the chunk's layers on its streams", std::memory_order_relaxed);
             if (rs_trace && rs_run) {
                 if (!rs_had) {   // (its own GPU work's end, for the line)
                     CK(cudaStreamSynchronize(s));
@@ -30628,6 +30682,35 @@ struct Model::Impl {
         }
         // another group's source: the rows it wrote for chunk kk into this device's copy, and the word that they are
         // taken (or that there were none)
+        // On HIP (ROCm), wait_flags_dma launches a GPU spin-wait kernel because there is no cuStreamWaitValue32.
+        // Spinning a GPU wave on CUDA1 while CUDA0 is still executing earlier layers can starve READ_ASSIST / blit
+        // queues under HSA_ENABLE_SDMA=0 and make SIGTERM/abort uninterruptible. Waiting on the host-mapped flag
+        // (written after __threadfence_system() in set_flag_kernel) avoids GPU spin-wait waves and exits promptly on
+        // abort/halt. DS4_HIP_HOST_HAND_WAIT=0 restores the GPU spin-wait.
+#if defined(MAYA_USE_HIP)
+        static const bool hip_host_hand_wait = [] {
+            const char* e = ds4_env("DS4_HIP_HOST_HAND_WAIT");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        auto host_wait_flags_hip = [&](const unsigned* flags, int nf, int stride, unsigned seq, const char* what) -> bool {
+            const char* prev_at = c.at.exchange(what, std::memory_order_relaxed);
+            for (int fi = 0; fi < nf; ++fi) {
+                const unsigned* fp = flags + (size_t) fi * stride;
+                int spins = 0;
+                while (__atomic_load_n(fp, __ATOMIC_ACQUIRE) < seq) {
+                    if (chunk_sig.is_aborted()) {
+                        c.at.store(prev_at, std::memory_order_relaxed);
+                        err = "chunk run aborted";
+                        return false;
+                    }
+                    if (++spins > 2000) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    else cpu_relax();
+                }
+            }
+            c.at.store(prev_at, std::memory_order_relaxed);
+            return true;
+        };
+#endif
         const auto take_src_on = [&](int sidx, int kk, cudaStream_t st) -> bool {
             Src& sr = srcs[(size_t) sidx];
             const int64_t q0 = run.p0[(size_t) kk];
@@ -30650,6 +30733,14 @@ struct Model::Impl {
                     err = "chunk run aborted";
                     return false;
                 }
+#if defined(MAYA_USE_HIP)
+                if (hip_host_hand_wait) {
+                    if (!host_wait_flags_hip(sr.flag(sl), 1, 32, run.seq[(size_t) kk], "waiting for remote source"))
+                        return false;
+                    for (int xi = 0; xi < x.n; ++xi)
+                        if (x.bytes[xi] > 0) CK(cudaMemcpyAsync(x.dst[xi], x.src[xi], x.bytes[xi], cudaMemcpyHostToDevice, st));
+                } else
+#endif
                 xfer_get_dma(x, sr.flag(sl), run.seq[(size_t) kk], st);
             }
             set_flag_dma(sr.x_ack + ((size_t) sl * devs.size() + di) * 32, run.seq[(size_t) kk], st);   // (taken, or none)
@@ -30951,6 +31042,12 @@ struct Model::Impl {
                                         err = "chunk run aborted";
                                         return false;
                                     }
+#if defined(MAYA_USE_HIP)
+                                    if (hip_host_hand_wait) {
+                                        if (!host_wait_flags_hip(fp, 1, 32, wp.win, "waiting for upstream hand-off"))
+                                            return false;
+                                    } else
+#endif
                                     wait_flags_dma(fp, 1, 32, wp.win, s);
                                     const int s0 = (int) ((int64_t) seg * hrows / 4);
                                     const int s1 = (int) ((int64_t) (seg + 1) * hrows / 4);
@@ -30973,6 +31070,12 @@ struct Model::Impl {
                                     err = "chunk run aborted";
                                     return false;
                                 }
+#if defined(MAYA_USE_HIP)
+                                if (hip_host_hand_wait) {
+                                    if (!host_wait_flags_hip(a.hand_flag[slot], nprev, 32, wp.win, "waiting for upstream hand-off"))
+                                        return false;
+                                } else
+#endif
                                 wait_flags_dma(a.hand_flag[slot], nprev, 32, wp.win, s);
                                 const Xfer x = chunk_xfer(a.hand[slot], c, T, false, hr0, hrows, hcand);
                                 for (int i = 0; i < x.n; ++i)
@@ -36791,6 +36894,19 @@ struct Model::Impl {
                         return false;
                 }
                 if (clen_max > 0 && !skip_indexer) {   // (skip: the multi window's runs one chain, attn_indexer_multi)
+                    bool restrict_ = false;
+                    for (int t = 0; t < T; ++t)
+                        restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
+                    static const bool short_dsa_skip = [] {
+                        const char* e = ds4_env("DS4_SHORT_DSA_SKIP");
+                        return e == nullptr || std::atoi(e) != 0;
+                    }();
+                    if (short_dsa_skip && clen_max <= g.ix_topk && !restrict_ && !index_check && !topk_check) {
+                        // Every visible compressed key fits in top-k: topk() emits the exact identity / tree-remapped
+                        // index list without reading d.scores, so skip i_wq_b, finish(d.iq), i_wproj, and index_score.
+                        topk(d.scores, (long long) d.scores_cap, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s,
+                             &d.tks);
+                    } else {
                     // (MAYA_DS4_ATTN_OL: i_wq_b reads q's norm, which the q side still writes on st)
                     if (qev != nullptr) CK(cudaStreamWaitEvent(s, qev, 0));
                     if (!mv_s(s, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err))
@@ -36815,9 +36931,6 @@ struct Model::Impl {
                     gemv_f16_rows(l.i_wproj, x, (size_t) D, g.ix_heads, D, T,
                                   1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
                     const long long ss = (long long) d.scores_cap;
-                    bool restrict_ = false;
-                    for (int t = 0; t < T; ++t)
-                        restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
                     if (l.uses_cand && restrict_) {
                         Rows cl{};   // the candidate positions of each query: its blocks x blk
                         int nmax = 0;
@@ -36861,7 +36974,24 @@ struct Model::Impl {
                             cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), cand_r,
                                         (int) cand_stride(), s);
                         }
-                        topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s, &d.tks);
+                        static const bool l20_cert_topk = [] {
+                            const char* e = ds4_env("DS4_L20_CERT_TOPK");
+                            return e == nullptr || std::atoi(e) != 0;
+                        }();
+                        bool all_restrict = l.cand_src && l20_cert_topk && !ttree && g.cand_topk > g.ix_topk &&
+                                            g.cand_topk <= 2048 && (g.cand_topk & (g.cand_topk - 1)) == 0 &&
+                                            bm_stride() >= (size_t) g.cand_topk * (size_t) (g.cand_blk + 1);
+                        const int cert_min_n = 2 * g.cand_topk * g.cand_blk;   // 32768: crossover where bitonic sort + 16K gather beats full scan
+                        if (all_restrict)
+                            for (int t = 0; t < T; ++t)
+                                all_restrict = all_restrict && lim.n[t] >= cert_min_n;
+                        if (all_restrict) {
+                            topk_from_cand_blocks(d.scores, ss, T, lim, cand_r, (int) cand_stride(), g.cand_topk,
+                                                  g.cand_blk, d.bm, (long long) bm_stride(), topk_r, (int) topk_stride(),
+                                                  s, &d.tks);
+                        } else {
+                            topk(d.scores, ss, T, lim, nullptr, 0, 1, topk_r, (int) topk_stride(), s, &d.tks);
+                        }
                         if (topk_check) {   // (into cand_r's rows past the window's: scratch here)
                             const size_t nw = (size_t) T * topk_stride();
                             std::vector<int> tkc_a(nw), tkc_b(nw);
@@ -36880,6 +37010,7 @@ struct Model::Impl {
                                              tkc_bad.load(), l.il, lim.n[0]);
                         }
                     }
+                    }   // end else (!short_dsa_skip)
                 }
             }
             if (l.kv_src && ng > 0) {
@@ -38903,6 +39034,7 @@ struct Model::Impl {
             sp.seed = seed;
             sp.counter = counter;
             sp.logit_bias = cur_bias;
+            bool got_next = false;
             if (n > 0) {
                 // (DS4_DSPARK_SAMPLE=1: drafts draft_multi drew through this very chain keep the q they were drawn from)
                 const bool own = r.seq >= 0 && (size_t) r.seq < mq_rec.size() &&
@@ -38932,27 +39064,47 @@ struct Model::Impl {
                                 "verify_multi: h2d(d_ints)"))
                     return false;
                 int h = 0;
-                const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
-                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-                if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st),
-                                "verify_multi: cudaMemcpyAsync(verdict)"))
-                    return false;
-                if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize(verdict)"))
-                    return false;
-                while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-                if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
+                static const bool block_verify_on = [] {
+                    const char* e = ds4_env("DS4_BLOCK_VERIFY");
+                    return e == nullptr || std::atoi(e) != 0;
+                }();
+                if (block_verify_on && d_specp != nullptr && fly_cfg().window <= 0) {
+                    const int* hr = pen_rows(r.p0 + 1, n + 1, sp, h, &q.toks);
+                    maya::kernels::sample_verify_block(lg, n, V, sp, d_specq, d_ints + 32, d_specp, d_ints + 16,
+                                                       hd.st, hr, h);
+                    if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, 2 * sizeof(int), cudaMemcpyDeviceToHost, hd.st),
+                                    "verify_multi: cudaMemcpyAsync(block verdict)"))
+                        return false;
+                    if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize(block verdict)"))
+                        return false;
+                    m = h_idx[0];
+                    next = h_idx[1];
+                    got_next = true;
+                } else {
+                    const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
+                    maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+                    if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st),
+                                    "verify_multi: cudaMemcpyAsync(verdict)"))
+                        return false;
+                    if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize(verdict)"))
+                        return false;
+                    while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+                    if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
+                }
             }
-            if (m < n) next = h_idx[m];
-            else {   // (every draft kept: the row after them, as sample_row's - its counter counter + n)
-                sp.counter = counter + (uint64_t) n;
-                int h = 0;
-                const int* hr = pen_rows(r.p0 + 1 + n, 1, sp, h, &q.toks);
-                maya::kernels::sample_tokens(lg + (size_t) n * V, 1, V, hr, h, sp, hd.tok, hd.st);
-                if (!check_cuda(cudaMemcpyAsync(&next, hd.tok, 4, cudaMemcpyDeviceToHost, hd.st),
-                                "verify_multi: cudaMemcpyAsync(next)"))
-                    return false;
-                if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize(next)"))
-                    return false;
+            if (!got_next) {
+                if (m < n) next = h_idx[m];
+                else {   // (every draft kept: the row after them, as sample_row's - its counter counter + n)
+                    sp.counter = counter + (uint64_t) n;
+                    int h = 0;
+                    const int* hr = pen_rows(r.p0 + 1 + n, 1, sp, h, &q.toks);
+                    maya::kernels::sample_tokens(lg + (size_t) n * V, 1, V, hr, h, sp, hd.tok, hd.st);
+                    if (!check_cuda(cudaMemcpyAsync(&next, hd.tok, 4, cudaMemcpyDeviceToHost, hd.st),
+                                    "verify_multi: cudaMemcpyAsync(next)"))
+                        return false;
+                    if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize(next)"))
+                        return false;
+                }
             }
         }
         if (lp_k >= 0) {   // (each kept token's row - the drafts', then next's - before the run is undone)

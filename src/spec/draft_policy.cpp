@@ -205,38 +205,70 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
     }
     const int base = fixed_rows + n;
     if (base >= max_rows) return;   // (no row left for a draft)
-    // the drafts in the order they are likeliest to hold, across the windows (a window's chain only falls, so its
-    // own order is kept): for every size of the step, its first drafts are the most tokens that size can commit
-    std::vector<int> order;
-    double tok = fixed_tokens + n, best_v = tok / row_ms(base);
-    int best_r = base;
-    for (int r = base; r < max_rows;) {
+
+    // Build a globally convex, non-decreasing cost curve hull[base..max_rows] that depends
+    // solely on the policy's cost table (never on draft confidences or lengths):
+    //   1. Over [base, hi_meas] (up to the largest measured size), take the lower convex hull
+    //      of monotone-clamped row_ms(r).
+    //   2. Beyond hi_meas (unmeasured kShape extrapolations), clamp marginal slope >= previous
+    //      slope so unmeasured guesses never pull down the measured convex hull.
+    // Because hull is convex and candidate survival probabilities are non-increasing,
+    // expected-tokens/ms is unimodal and stopping at the first decline is strictly causal
+    // (preventing speculative sampling bias under DS4_DSPARK_SAMPLE=1).
+    int hi_meas = base;
+    for (int r = base; r <= max_rows; ++r)
+        if (cost_n_[(size_t) band_][r] > 0) hi_meas = r;
+    double raw[kMaxT + 1] = {};
+    for (int r = base; r <= hi_meas; ++r) raw[r] = row_ms(r);
+    for (int r = hi_meas - 1; r >= base; --r) raw[r] = std::min(raw[r], raw[r + 1]);
+    int hv[kMaxT + 1];
+    int hn = 0;
+    for (int r = base; r <= hi_meas; ++r) {
+        while (hn >= 2) {
+            const int a = hv[hn - 2], b = hv[hn - 1];
+            if ((raw[b] - raw[a]) * (double) (r - b) > (raw[r] - raw[b]) * (double) (b - a)) --hn;
+            else break;
+        }
+        hv[hn++] = r;
+    }
+    double hull[kMaxT + 1] = {};
+    for (int hi = 0; hi < hn - 1; ++hi) {
+        const int a = hv[hi], b = hv[hi + 1];
+        for (int r = a; r <= b; ++r)
+            hull[r] = raw[a] + (raw[b] - raw[a]) * (double) (r - a) / (double) (b - a);
+    }
+    hull[hv[hn - 1]] = raw[hv[hn - 1]];
+    for (int r = hi_meas + 1; r <= max_rows; ++r) {
+        const double prev_slope = (r - 1 > base) ? (hull[r - 1] - hull[r - 2]) : 0.0;
+        hull[r] = std::max(row_ms(r), hull[r - 1] + prev_slope);
+    }
+
+    // Single strictly causal greedy pass: advance while tokens/hull_cost improves, or
+    // take at most one immediate probe step into an unsure size when its draft likely holds.
+    // Never look past the first rejected candidate.
+    double tok = fixed_tokens + n;
+    double cur_v = tok / hull[base];
+    for (int r = base; r < max_rows; ++r) {
         int bi = -1;
         double bq = -1.0;
         for (int i = 0; i < n; ++i)
             if (at[(size_t) i] - 1 < top[(size_t) i] && q[i][at[(size_t) i] - 1] > bq)
                 bq = q[i][at[(size_t) i] - 1], bi = i;
         if (bi < 0) break;
-        order.push_back(bi);
-        ++at[(size_t) bi];
-        tok += bq;
-        const double v = tok / row_ms(++r);
-        if (v > best_v) best_v = v, best_r = r;   // (the cost is not convex: every size is weighed)
-    }
-    const int planned = best_r - base;
-    for (int j = 0; j < planned; ++j) ++rows[order[(size_t) j]];
-    // a size not known well enough (fewer than kProbes rounds, or none for kStale): the smallest one past the plan is
-    // tried, its rows the next drafts in that order, while each of them holds at least kTryOdds of the time - so a
-    // cost measured once in a slow stretch, or only guessed, cannot keep a size out for good (the drafts are verified
-    // either way: only this round's speed is at stake)
-    std::vector<int> probe(rows, rows + n);
-    for (int j = planned, r = best_r; j < (int) order.size(); ++j) {
-        const int i = order[(size_t) j];
-        if (q[i][probe[(size_t) i] - 1] < kTryOdds) break;
-        ++probe[(size_t) i];
-        if (unsure(++r)) {
-            std::copy(probe.begin(), probe.end(), rows);
-            return;
+        const double next_tok = tok + bq;
+        const double next_v = next_tok / hull[r + 1];
+        if (next_v > cur_v) {
+            ++at[(size_t) bi];
+            ++rows[bi];
+            tok = next_tok;
+            cur_v = next_v;
+        } else if (unsure(r + 1) && bq >= kTryOdds) {
+            // Causal single-step probe: only depends on drafts already accepted and bq.
+            ++at[(size_t) bi];
+            ++rows[bi];
+            break;
+        } else {
+            break;
         }
     }
 }

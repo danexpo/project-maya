@@ -335,6 +335,88 @@ int main() {
                       picks, diffs);
         check(diffs == 0, what);
     }
+    {   // 9. strict prefix causality and zero sampling bias under non-convex row costs
+        DraftPolicy nc(16);
+        const double pc_costs[6] = {37.9, 50.5, 56.5, 73.8, 84.0, 81.8};
+        for (int rep = 0; rep < 10; ++rep)
+            for (int r = 1; r <= 6; ++r) nc.observe_cost(r, pc_costs[r - 1]);
+        // Prefix causality: if window(a) == w (meaning draft w-1 was rejected), altering conf[w..] must not change w.
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> U(0.05f, 0.99f);
+        int causal_viol = 0;
+        for (int trial = 0; trial < 2000; ++trial) {
+            float ca[5], cb[5];
+            for (int i = 0; i < 5; ++i) ca[i] = cb[i] = U(rng);
+            double qa[5], qb[5];
+            nc.chain(ca, 5, qa);
+            const int wa = nc.window(qa, 5, 16);
+            if (wa <= 5) {
+                for (int i = wa; i < 5; ++i) cb[i] = (trial & 1) ? 0.999f : 0.01f;
+                nc.chain(cb, 5, qb);
+                if (nc.window(qb, 5, 16) != wa) ++causal_viol;
+            }
+        }
+        check(causal_viol == 0, "non-convex costs: window choice is strictly prefix-causal (0 lookahead)");
+
+        // Same check with an unsure size two steps ahead (r=5 unsure, r=1..4 measured).
+        DraftPolicy up(16);
+        for (int rep = 0; rep < 5; ++rep) {
+            up.observe_cost(1, 30.0);
+            up.observe_cost(2, 50.0);
+            up.observe_cost(3, 85.0);
+            up.observe_cost(4, 140.0);
+        }
+        int probe_viol = 0;
+        for (int trial = 0; trial < 500; ++trial) {
+            float ca[5] = {0.9f, 0.25f, 0.99f, 0.99f, 0.99f};
+            float cb[5] = {0.9f, 0.25f, 0.05f, 0.05f, 0.05f};
+            ca[0] = cb[0] = U(rng);
+            ca[1] = cb[1] = U(rng);
+            double qa[5], qb[5];
+            up.chain(ca, 5, qa);
+            up.chain(cb, 5, qb);
+            const int wa = up.window(qa, 5, 16);
+            if (wa <= 2 && up.window(qb, 5, 16) != wa) ++probe_viol;
+        }
+        check(probe_viol == 0, "unsure-size probing: never looks past a rejected draft");
+
+        // Exact marginal distribution check when conf[1] depends on sampled draft d0.
+        // Construct a non-convex cost curve where lookahead would jump from r=1 to r=3 when d0=0 gives high conf[1].
+        DraftPolicy ex(16);
+        for (int rep = 0; rep < 10; ++rep) {
+            ex.observe_cost(1, 40.0);
+            ex.observe_cost(2, 95.0);
+            ex.observe_cost(3, 75.0);
+        }
+        const double p0[2] = {0.45, 0.55};
+        const double q0[2] = {0.65, 0.35};
+        const float conf0 = 0.55f;
+        const float conf1_by_d0[2] = {0.99f, 0.05f};
+        double marg[2] = {0.0, 0.0};
+        for (int d0 = 0; d0 < 2; ++d0) {
+            float cf[2] = {conf0, conf1_by_d0[d0]};
+            double qq[2];
+            ex.chain(cf, 2, qq);
+            const int w = ex.window(qq, 2, 16);
+            if (w == 1) {
+                // Plain target draw (no draft verified)
+                marg[0] += q0[d0] * p0[0];
+                marg[1] += q0[d0] * p0[1];
+            } else {
+                // Speculative verify of d0
+                const double acc = std::min(1.0, p0[d0] / q0[d0]);
+                marg[d0] += q0[d0] * acc;
+                double r0 = std::max(0.0, p0[0] - q0[0]), r1 = std::max(0.0, p0[1] - q0[1]);
+                double rz = r0 + r1;
+                if (rz > 0.0) {
+                    marg[0] += q0[d0] * (1.0 - acc) * (r0 / rz);
+                    marg[1] += q0[d0] * (1.0 - acc) * (r1 / rz);
+                }
+            }
+        }
+        const double err = std::max(std::fabs(marg[0] - p0[0]), std::fabs(marg[1] - p0[1]));
+        check(err < 1e-12, "exact marginal over token-dependent conf[1] has zero bias (<1e-12)");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

@@ -73,6 +73,15 @@ void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerP
 void sample_verify(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
                    const int* draft, int* out, void* stream, const int* history = nullptr, int history_len = 0);
 
+// Joint block speculative verification (Sun et al., ICLR 2025, arXiv:2403.10444).
+// `logits` has (n_drafts + 1) rows: rows 0..n_drafts-1 judge draft[0..n_drafts-1] against q[0..n_drafts-1],
+// and row n_drafts is the bonus token row drawn if all n_drafts are accepted.
+// `p_scratch` is a device buffer of at least (n_drafts + 1) SpecList entries.
+// Writes out[0] = accepted draft count m in [0, n_drafts], out[1] = next token (residual correction or bonus).
+void sample_verify_block(const float* logits, int n_drafts, int n_vocab, const SamplerParams& p, const SpecList* q,
+                         const int* draft, SpecList* p_scratch, int* out, void* stream,
+                         const int* history = nullptr, int history_len = 0);
+
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
 // `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the

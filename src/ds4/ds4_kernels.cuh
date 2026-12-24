@@ -306,6 +306,13 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
 /// query sees; the block of its newest position is pinned; the top r.k[t] blocks -> out[t] (bm: scratch rows bm_stride).
 void cand_blocks(const float* score, long long stride, int T, const Rows& r, int blk, float* bm, long long bm_stride,
                  int* out, int out_stride, cudaStream_t s);
+/// Exact Layer-20 certified top-k reuse: sorts each row's `cand_k` (power of 2, <= 2048) retained candidate block IDs
+/// ascending into `sorted_cand` and gathers their `blk`-wide scores from `scores` into `gathered` (both packed inside
+/// `bm` scratch when `bm_stride >= cand_k * (blk + 1)`), then runs exact `topk` over only those `<= cand_k * blk`
+/// positions. Bit-exact whenever `cand_k - 1 >= r.k[t]` and `cand_blocks` pinned the final block.
+void topk_from_cand_blocks(const float* scores, long long stride, int T, const Rows& r, const int* cand,
+                           int cand_stride, int cand_k, int blk, float* bm_scratch, long long bm_stride,
+                           int* out, int out_stride, cudaStream_t s, const TopkScratch* sc = nullptr);
 
 /// Sparse attention, query t: heads x d values of q[t] against win rows win0[t] .. win0[t] + nwin[t] - 1 of the window
 /// buffer (d BF16 each) and the nsel[t] compressed rows ckv[sel[t][i]] (format ckv_fmt: the cache's kKvFp4, or kKvBf16);

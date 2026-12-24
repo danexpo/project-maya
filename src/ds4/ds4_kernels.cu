@@ -2974,6 +2974,54 @@ __global__ void block_max_kernel(const float* __restrict__ score, long long stri
     bm[(long long) t * bm_stride + b] = m;
 }
 
+// Sort up to 2048 candidate block IDs ascending in shared memory (bitonic sort) and gather their `blk`-wide
+// score slices contiguously so exact token top-k only scans cand_k * blk (16,384) entries instead of up to 524K.
+__global__ void __launch_bounds__(1024) sort_gather_cand_kernel(const float* __restrict__ scores, long long stride,
+                                                                Rows r, const int* __restrict__ cand, int cand_stride,
+                                                                int cand_k, int blk, float* __restrict__ bm_scratch,
+                                                                long long bm_stride) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ int sb[2048];
+    const int t = (int) blockIdx.x;
+    int n, k;
+    rows_at(r, t, n, k);
+    (void) k;
+    const int nb = (n + blk - 1) / blk;
+    if (nb <= cand_k || cand_k <= 0 || cand_k > 2048) return;
+    const int* cin = cand + (size_t) t * cand_stride;
+    for (int i = threadIdx.x; i < cand_k; i += blockDim.x) sb[i] = cin[i];
+    __syncthreads();
+    // Bitonic sort ascending on power-of-two cand_k (<= 2048)
+    for (int size = 2; size <= cand_k; size <<= 1) {
+        for (int step = size >> 1; step > 0; step >>= 1) {
+            for (int idx = threadIdx.x; idx < (cand_k >> 1); idx += blockDim.x) {
+                const int lo_mask = step - 1;
+                const int i = ((idx & ~lo_mask) << 1) | (idx & lo_mask);
+                const int j = i | step;
+                const bool asc = ((i & size) == 0);
+                const int a = sb[i], b = sb[j];
+                if (asc ? (a > b) : (a < b)) {
+                    sb[i] = b;
+                    sb[j] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    float* g_out = bm_scratch + (long long) t * bm_stride;
+    int* c_out = reinterpret_cast<int*>(g_out + (long long) cand_k * blk);
+    for (int i = threadIdx.x; i < cand_k; i += blockDim.x) c_out[i] = sb[i];
+    const float* srow = scores + (long long) t * stride;
+    const int tail_len = n - ((n - 1) / blk) * blk;
+    const int total = (cand_k - 1) * blk + tail_len;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        const int b = sb[i / blk];
+        const int pos = b * blk + (i % blk);
+        g_out[i] = pos < n ? srow[pos] : -INFINITY;
+    }
+}
+
 // ---------------------------------------------------------------- sparse attention, a block a (head, query)
 constexpr int kAttTile = 64;
 
@@ -8591,6 +8639,26 @@ void cand_blocks(const float* score, long long stride, int T, const Rows& r, int
     const int threads_needed = (blk == 8) ? (nb_max * 2) : nb_max;
     pdl_launch(block_max_kernel, dim3(cdiv(threads_needed, kThreads), T), kThreads, 0, s, score, stride, r, blk, bm, bm_stride);
     topk(bm, bm_stride, T, rb, nullptr, 0, 1, out, out_stride, s);
+}
+
+void topk_from_cand_blocks(const float* scores, long long stride, int T, const Rows& r, const int* cand,
+                           int cand_stride, int cand_k, int blk, float* bm_scratch, long long bm_stride,
+                           int* out, int out_stride, cudaStream_t s, const TopkScratch* sc) {
+    graphs::Dyn dyn;
+    if (T <= 0) return;
+    pdl_launch(sort_gather_cand_kernel, (unsigned) T, 1024, 0, s, scores, stride, r, cand, cand_stride, cand_k, blk,
+               bm_scratch, bm_stride);
+    Rows tr{};
+    tr.tree_on = r.tree_on;
+    tr.tree_g0 = r.tree_g0;
+    if (r.tree_on) std::memcpy(tr.tree_map, r.tree_map, sizeof tr.tree_map);
+    for (int t = 0; t < T; ++t) {
+        const int tail_len = r.n[t] - ((r.n[t] - 1) / blk) * blk;
+        tr.n[t] = (cand_k - 1) * blk + tail_len;
+        tr.k[t] = r.k[t];
+    }
+    const int* sorted_cand = reinterpret_cast<const int*>(bm_scratch + (long long) cand_k * blk);
+    topk(bm_scratch, bm_stride, T, tr, sorted_cand, (int) bm_stride, blk, out, out_stride, s, sc);
 }
 
 // the multiprocessors of the current device (cached a device)

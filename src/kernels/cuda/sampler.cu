@@ -463,6 +463,11 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
             q->n = n_keep;
             for (int i = 0; i < n_keep; ++i) { q->ids[i] = sel_ids[i]; q->p[i] = w[i]; }
             out[t] = draw(philox_uniform(p.seed ^ kSpecDraftKey, p.counter + (uint64_t) t));
+        } else if constexpr (MODE == 3) {
+            // Emit exact target kept list p[t] into ql + t for joint block verification.
+            SpecList* dst = ql + t;
+            dst->n = n_keep;
+            for (int i = 0; i < n_keep; ++i) { dst->ids[i] = sel_ids[i]; dst->p[i] = w[i]; }
         } else {
             const SpecList* q = ql + t;
             const int d = draft[t];
@@ -578,6 +583,126 @@ void sample_verify(const float* logits, int n_tokens, int n_vocab, const Sampler
         logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
         draft);
     spec_launched("sample_verify", stream);
+}
+
+// Joint block speculative verification over precomputed target SpecLists p_list[0..n_drafts]
+// and draft SpecLists q_list[0..n_drafts-1] (Sun et al., ICLR 2025, arXiv:2403.10444).
+// Uses round-isolated Philox keys (folding p.counter into the key) so inspecting uniforms beyond
+// the committed prefix never collides with subsequent rounds.
+constexpr uint64_t kSpecBlockAccKey = 0x517cc1b727220a95ull;
+constexpr uint64_t kSpecBlockResKey = 0x94d049bb133111ebull;
+
+__global__ void sampler_block_verify_kernel(const SpecList* __restrict__ p_list,
+                                            const SpecList* __restrict__ q_list,
+                                            const int* __restrict__ draft,
+                                            int n_drafts, uint64_t seed, uint64_t counter,
+                                            int* __restrict__ out) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    constexpr int KMAX = 64;
+    constexpr int MAXD = 32;
+    if (n_drafts > MAXD) n_drafts = MAXD;
+
+    auto list_prob = [](const SpecList& s, int id) -> double {
+        const int sn = s.n < KMAX ? s.n : KMAX;
+        for (int j = 0; j < sn; ++j)
+            if (s.ids[j] == id) return s.p[j];
+        return 0.0;
+    };
+    auto draw_plain = [](const SpecList& s, float u) -> int {
+        const int sn = s.n < KMAX ? s.n : KMAX;
+        double cum = 0.0;
+        int pick = s.ids[sn - 1];
+        for (int j = 0; j < sn; ++j) {
+            cum += s.p[j];
+            if ((double) u < cum) { pick = s.ids[j]; break; }
+        }
+        return pick;
+    };
+
+    // Determine effective block prefix where q_i(d_i) > 0.
+    int n_eff = 0;
+    double r[MAXD + 1];
+    r[0] = 1.0;
+    for (int i = 0; i < n_drafts; ++i) {
+        const int d = draft[i];
+        const double qd = list_prob(q_list[i], d);
+        if (qd <= 0.0) break;
+        const double pd = list_prob(p_list[i], d);
+        const double ratio = r[i] * (pd / qd);
+        r[i + 1] = ratio < 1.0 ? ratio : 1.0;
+        n_eff = i + 1;
+    }
+
+    const uint64_t acc_key = seed ^ kSpecBlockAccKey ^ (counter * 0x9e3779b97f4a7c15ull);
+    const uint64_t res_key = seed ^ kSpecBlockResKey ^ (counter * 0xbf58476d1ce4e5b9ull);
+
+    int m = 0;
+    for (int i = n_eff; i >= 1; --i) {
+        const float u = philox_uniform(acc_key, (uint64_t) i);
+        if (i == n_eff) {
+            if ((double) u < r[n_eff]) { m = n_eff; break; }
+        } else {
+            const SpecList& pi = p_list[i];
+            const SpecList& qi = q_list[i];
+            const int pn = pi.n < KMAX ? pi.n : KMAX;
+            double z = 0.0;
+            for (int j = 0; j < pn; ++j) {
+                const double x = r[i] * pi.p[j] - list_prob(qi, pi.ids[j]);
+                if (x > 0.0) z += x;
+            }
+            const double denom = z + (1.0 - r[i]);
+            const double h = (denom > 0.0 && z > 0.0) ? (z / denom) : 0.0;
+            if ((double) u < h) { m = i; break; }
+        }
+    }
+
+    int next = -1;
+    if (m == n_eff) {
+        // All n_eff drafts accepted: draw from p_list[n_eff] (bonus row if n_eff == n_drafts,
+        // or plain target draw at the first un-queued draft).
+        const float u = philox_uniform(seed, counter + (uint64_t) n_eff);
+        next = draw_plain(p_list[n_eff], u);
+    } else {
+        // Rejected at m: sample from normalized residual [r[m] * p_m(x) - q_m(x)]_+.
+        const SpecList& pm = p_list[m];
+        const SpecList& qm = q_list[m];
+        const int pn = pm.n < KMAX ? pm.n : KMAX;
+        double res[KMAX];
+        double z = 0.0;
+        for (int j = 0; j < pn; ++j) {
+            const double x = r[m] * pm.p[j] - list_prob(qm, pm.ids[j]);
+            res[j] = x > 0.0 ? x : 0.0;
+            z += res[j];
+        }
+        const float u = philox_uniform(res_key, (uint64_t) m);
+        if (z > 0.0) {
+            double cum = 0.0;
+            for (int j = 0; j < pn; ++j) {
+                if (res[j] <= 0.0) continue;
+                next = pm.ids[j];
+                cum += res[j] / z;
+                if ((double) u < cum) break;
+            }
+        } else {
+            next = draw_plain(pm, u);
+        }
+    }
+    out[0] = m;
+    out[1] = next;
+}
+
+void sample_verify_block(const float* logits, int n_drafts, int n_vocab, const SamplerParams& p, const SpecList* q,
+                         const int* draft, SpecList* p_scratch, int* out, void* stream,
+                         const int* history, int history_len) {
+    if (n_drafts <= 0) return;
+    const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
+    spec_check("sample_verify_block", n_drafts + 1, n_vocab, p, pen);
+    const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;
+    sampler_kernel<3><<<(unsigned) (n_drafts + 1), 1024, shmem, (cudaStream_t) stream>>>(
+        logits, n_vocab, n_drafts + 1, pen ? history : nullptr, pen ? history_len : 0, p, nullptr, p_scratch, nullptr);
+    sampler_block_verify_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(
+        p_scratch, q, draft, n_drafts, p.seed, p.counter, out);
+    spec_launched("sample_verify_block", stream);
 }
 
 }  // namespace maya::kernels
