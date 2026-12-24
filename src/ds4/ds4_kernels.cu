@@ -598,8 +598,10 @@ __device__ __forceinline__ void hc_split_row(const float* mx, const float* __res
         c = on ? c : 0.0f;
         c = c / (col_sum(c) + eps);                     // each destination column over its sources
         for (int it = 1; it < iters; ++it) {
+            const uint32_t prev = __float_as_uint(c);
             c = c / (row_sum(c) + eps);
             c = c / (col_sum(c) + eps);
+            if ((__ballot_sync(0xffffffffu, on && __float_as_uint(c) != prev) & 0xffffu) == 0u) break;
         }
         if (on) comb[lane] = c;
         return;
@@ -668,8 +670,10 @@ __global__ void hc_split4_kernel(const float* __restrict__ mixes, const float* _
     c = on ? c : 0.0f;
     c = c / (col_sum(c) + eps);
     for (int it = 1; it < iters; ++it) {
+        const uint32_t prev = __float_as_uint(c);
         c = c / (row_sum(c) + eps);
         c = c / (col_sum(c) + eps);
+        if ((__ballot_sync(0xffffffffu, on && __float_as_uint(c) != prev) & 0xffffu) == 0u) break;
     }
     if (on) comb[t * 64 + lane] = c;
 }
@@ -732,8 +736,10 @@ __global__ void __launch_bounds__(kThreads) hc_mix_split4_kernel(const float* __
     c = on ? c : 0.0f;
     c = c / (col_sum(c) + hc_eps);
     for (int it = 1; it < iters; ++it) {
+        const uint32_t prev = __float_as_uint(c);
         c = c / (row_sum(c) + hc_eps);
         c = c / (col_sum(c) + hc_eps);
+        if ((__ballot_sync(0xffffffffu, on && __float_as_uint(c) != prev) & 0xffffu) == 0u) break;
     }
     if (on) comb[(size_t) t * 64 + lane] = c;
 }
@@ -812,8 +818,10 @@ hc_mix_split4_batched_kernel(const float* __restrict__ h, const TF* __restrict__
     c = on ? c : 0.0f;
     c = c / (col_sum(c) + hc_eps);
     for (int it = 1; it < iters; ++it) {
+        const uint32_t prev = __float_as_uint(c);
         c = c / (row_sum(c) + hc_eps);
         c = c / (col_sum(c) + hc_eps);
+        if ((__ballot_sync(0xffffffffu, on && __float_as_uint(c) != prev) & 0xffffu) == 0u) break;
     }
     if (on) comb[(size_t) t * 64 + lane] = c;
 }
@@ -1087,8 +1095,10 @@ __global__ void __launch_bounds__(1024) hc_split_pre_norm_kernel(const HcFuse a)
     c = on ? c : 0.0f;
     c = c / (col_sum(c) + eps);                     // each destination column over its sources
     for (int it = 1; it < a.iters; ++it) {
+        const uint32_t prev = __float_as_uint(c);
         c = c / (row_sum(c) + eps);
         c = c / (col_sum(c) + eps);
+        if ((__ballot_sync(0xffffffffu, on && __float_as_uint(c) != prev) & 0xffffu) == 0u) break;
     }
     if (on) comb[lane] = c;
 }
@@ -1193,29 +1203,30 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
 #pragma unroll
             for (int b = 0; b < kB; ++b) {
                 acc += hv[b].x * wv[b].x + hv[b].y * wv[b].y + hv[b].z * wv[b].z + hv[b].w * wv[b].w;
-                sq += hv[b].x * hv[b].x + hv[b].y * hv[b].y + hv[b].z * hv[b].z + hv[b].w * hv[b].w;
+                if (gq == 0)
+                    sq += hv[b].x * hv[b].x + hv[b].y * hv[b].y + hv[b].z * hv[b].z + hv[b].w * hv[b].w;
             }
         }
         for (; k < hcdim; k += kStep) {
             const float4 hv = *(const float4*) (xh + k);
             const float4 wv = w16 != nullptr ? hc_fn_ld(w16, k) : *(const float4*) (w + k);
             acc += hv.x * wv.x + hv.y * wv.y + hv.z * wv.z + hv.w * wv.w;
-            sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
+            if (gq == 0) sq += hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w;
         }
     }
     acc = warp_sum(acc);
-    sq = warp_sum(sq);
+    if (gq == 0) sq = warp_sum(sq);
     if (lane == 0) {
         red[gq][0][wg] = acc;
-        red[gq][1][wg] = sq;
+        if (gq == 0) red[0][1][wg] = sq;
     }
     __syncthreads();
     if (wg == 0) {
         const float ua = warp_sum(lane < 8 ? red[gq][0][lane] : 0.0f);
-        const float us = warp_sum(lane < 8 ? red[gq][1][lane] : 0.0f);
+        const float us = gq == 0 ? warp_sum(lane < 8 ? red[0][1][lane] : 0.0f) : 0.0f;
         if (lane == 0) {
             tot[gq][0] = ua;
-            tot[gq][1] = us;
+            if (gq == 0) tot[0][1] = us;
         }
     }
     __syncthreads();
@@ -1223,7 +1234,7 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
     if (st == 0) {
         last[gq] = 0u;
         if (m < a.n_mix) {
-            mixes[t * 32 + m] = tot[gq][0] * rsqrtf(tot[gq][1] / (float) hcdim + a.mix_eps);
+            mixes[t * 32 + m] = tot[gq][0] * rsqrtf(tot[0][1] / (float) hcdim + a.mix_eps);
             __threadfence();   // (the mix stored before the count says so)
             last[gq] = atomicAdd(a.cnt + t, 1u) == (unsigned) a.n_mix - 1 ? 1u : 0u;
         }
@@ -1266,8 +1277,10 @@ __global__ void __launch_bounds__(1024) hc_msn_kernel(const HcMsn a) {
     c = on ? c : 0.0f;
     c = c / (col_sum(c) + eps);
     for (int it = 1; it < f.iters; ++it) {
+        const uint32_t prev = __float_as_uint(c);
         c = c / (row_sum(c) + eps);
         c = c / (col_sum(c) + eps);
+        if ((__ballot_sync(0xffffffffu, on && __float_as_uint(c) != prev) & 0xffffu) == 0u) break;
     }
     if (on) comb[lane] = c;
 }
@@ -2251,8 +2264,9 @@ __device__ __forceinline__ int ix_e2m1_4(unsigned x) {
 }
 
 template <int TQ>
-__device__ __forceinline__ void ix_dp4a(const float* q, const float* w, const uint8_t* kc, int n, const int* cand,
-                                        int cs, int blk, const Rows& lim, float* out, long long os) {
+__device__ __forceinline__ void ix_dp4a(const float* q, const float* w, const uint8_t* kc, KeyRows k_rows,
+                                        int use_krows, int n, const int* cand, int cs, int blk, const Rows& lim,
+                                        float* out, long long os) {
     pdl_wait();
     pdl_trigger();
     __shared__ IndexQ4 a[TQ];
@@ -2296,7 +2310,8 @@ __device__ __forceinline__ void ix_dp4a(const float* q, const float* w, const ui
         else out[(t0 + r) * os + i] = -INFINITY;
     }
     if (!mask) return;
-    const uint8_t* row = kc + (size_t) p * kv_row_bytes(kKvFp4p, 128);
+    const uint8_t* kb_base = use_krows ? (const uint8_t*) k_rows.p[t0] : kc;
+    const uint8_t* row = kb_base + (size_t) p * kv_row_bytes(kKvFp4p, 128);
     int kb[4][8];
     float ks[4];
 #pragma unroll
@@ -2330,24 +2345,25 @@ __device__ __forceinline__ void ix_dp4a(const float* q, const float* w, const ui
     }
 }
 
-__global__ void __launch_bounds__(256) index_score_dp4a_kernel(const float* q, const float* w, const uint8_t* k, int n,
-                                                               const int* cand, int cs, int blk, Rows lim, float* out,
-                                                               long long os) {
-    ix_dp4a<1>(q, w, k, n, cand, cs, blk, lim, out, os);
+__global__ void __launch_bounds__(256) index_score_dp4a_kernel(const float* q, const float* w, const uint8_t* k,
+                                                               KeyRows k_rows, int use_krows, int n, const int* cand,
+                                                               int cs, int blk, Rows lim, float* out, long long os) {
+    ix_dp4a<1>(q, w, k, k_rows, use_krows, n, cand, cs, blk, lim, out, os);
 }
 
 template <int TQ>
 __global__ void __launch_bounds__(256) index_score_dp4a_mq_kernel(const float* q, const float* w, const uint8_t* k,
                                                                   int n, Rows lim, float* out, long long os) {
-    ix_dp4a<TQ>(q, w, k, n, nullptr, 0, 1, lim, out, os);
+    ix_dp4a<TQ>(q, w, k, KeyRows{}, 0, n, nullptr, 0, 1, lim, out, os);
 }
 #endif
 
 #if defined(MAYA_USE_HIP)
 template <int HD>
 __global__ void __launch_bounds__(kThreads) index_score_sdot4_kernel(
-    const float* __restrict__ q, const float* __restrict__ w, const uint8_t* __restrict__ kc, int heads, int n,
-    const int* __restrict__ cand, int cand_stride, int blk, Rows lim, float* __restrict__ out, long long out_stride) {
+    const float* __restrict__ q, const float* __restrict__ w, const uint8_t* __restrict__ kc, KeyRows k_rows,
+    int use_krows, int heads, int n, const int* __restrict__ cand, int cand_stride, int blk, Rows lim,
+    float* __restrict__ out, long long out_stride) {
     pdl_wait();
     pdl_trigger();
     constexpr int NB = HD / 32;
@@ -2392,7 +2408,8 @@ __global__ void __launch_bounds__(kThreads) index_score_sdot4_kernel(
         o[i] = -INFINITY;
         return;
     }
-    const uint8_t* kr = kc + (size_t) p * kv_row_bytes(kKvFp4p, HD);
+    const uint8_t* kb_base = use_krows ? (const uint8_t*) k_rows.p[t] : kc;
+    const uint8_t* kr = kb_base + (size_t) p * kv_row_bytes(kKvFp4p, HD);
     float acc[32];
 #pragma unroll
     for (int h = 0; h < 32; ++h) acc[h] = 0.0f;
@@ -8495,8 +8512,8 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         const uint8_t* kp = (const uint8_t*) k;
         const int gx = cdiv(n, kThreads);
         if (cand != nullptr || T == 1) {
-            pdl_launch(index_score_dp4a_kernel, dim3(gx, T), kThreads, 0, s, q, w, kp, n, cand, cand_stride, blk, lim,
-                       out, out_stride);
+            pdl_launch(index_score_dp4a_kernel, dim3(gx, T), kThreads, 0, s, q, w, kp, KeyRows{}, 0, n, cand,
+                       cand_stride, blk, lim, out, out_stride);
             return;
         }
 #define IX_DP4A_MQ(N)                                                                                                  \
@@ -8517,8 +8534,8 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #if defined(MAYA_USE_HIP)
     if (tc && kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32 && !lim.tree_on && index_sdot4_want()) {
         const size_t sdot_smem = (size_t) (heads * (hd / 4 + hd / 32) + heads) * sizeof(float);
-        pdl_launch(index_score_sdot4_kernel<128>, grid, kThreads, sdot_smem, s, q, w, (const uint8_t*) k, heads,
-                   n, cand, cand_stride, blk, lim, out, out_stride);
+        pdl_launch(index_score_sdot4_kernel<128>, grid, kThreads, sdot_smem, s, q, w, (const uint8_t*) k, KeyRows{}, 0,
+                   heads, n, cand, cand_stride, blk, lim, out, out_stride);
         return;
     }
 #endif
@@ -8531,23 +8548,18 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                    heads, n, cand, cand_stride, blk, lim, out, out_stride, 0);
 }
 
-// whether the portable multi-conversation index_score_rows matches single-run index_score dispatch on this device
+// whether multi-conversation index_score_rows matches single-run index_score dispatch on this device
 bool index_rows_ok() {
     if (index_tc_want()) return false;
-#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    if (index_dp4a_want()) return false;
-#elif defined(MAYA_USE_HIP)
-    if (index_sdot4_want()) return false;
-#endif
 #if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
     if (index_tc_env_val() != 0 && sm120a::device_ready()) return false;
 #endif
     return true;
 }
 
-// index_score over the rows of several conversations (k_rows.p[t] that row's conversation's keys) - the
-// portable kernel only, the same launches index_score's, each row's picks its per-run call's.  false: the tensor
-// cores' or native sm_120a kernel is on (single base only), or the shapes not covered - the caller its per-run calls
+// index_score over the rows of several conversations (k_rows.p[t] that row's conversation's keys): supports
+// native DP4A (CUDA Volta), SDOT4 (HIP RDNA2), and the portable kernel.  false: tensor cores or sm_120a is on
+// (single base only), or the shapes not covered - the caller uses its per-run calls.
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
                       cudaStream_t s, int kfmt) {
@@ -8558,8 +8570,27 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
     }
     if (n <= 0 || T < 1 || T > kWin) return false;
     if (!index_rows_ok() || index_sm120a_want(kfmt, n, T, true)) return false;
-    const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     const dim3 grid(cdiv(n, kThreads), T);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (kfmt == kKvFp4p && heads == 32 && hd == 128 && !lim.tree_on && ((uintptr_t) q & 15u) == 0 &&
+        index_dp4a_want()) {
+        bool aligned = true;
+        for (int t = 0; t < T; ++t) aligned = aligned && (((uintptr_t) k_rows.p[t] & 15u) == 0);
+        if (aligned) {
+            pdl_launch(index_score_dp4a_kernel, grid, kThreads, 0, s, q, w, nullptr, k_rows, 1, n, cand, cand_stride,
+                       blk, lim, out, out_stride);
+            return true;
+        }
+    }
+#elif defined(MAYA_USE_HIP)
+    if (kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32 && !lim.tree_on && index_sdot4_want()) {
+        const size_t sdot_smem = (size_t) (heads * (hd / 4 + hd / 32) + heads) * sizeof(float);
+        pdl_launch(index_score_sdot4_kernel<128>, grid, kThreads, sdot_smem, s, q, w, nullptr, k_rows, 1, heads, n,
+                   cand, cand_stride, blk, lim, out, out_stride);
+        return true;
+    }
+#endif
+    const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     if (kfmt == kKvFp4p)
         pdl_launch(index_score_kernel<128, kKvFp4p>, grid, kThreads, smem, s, q, w, nullptr,
                    k_rows, 1, heads, n, cand, cand_stride, blk, lim, out, out_stride, 0);

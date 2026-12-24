@@ -35631,9 +35631,13 @@ struct Model::Impl {
                 const int64_t clen_max = (p0 + T) / R;
                 const bool restrict_ = l.uses_cand && g.cand_blk > 0 && g.cand_topk > 0 &&
                                        (clen_max + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
+                const bool short_skip = !restrict_ && clen_max <= g.ix_topk;
+                const int64_t cert_min_n = (int64_t) 2 * g.cand_topk * g.cand_blk;
+                const bool cert = !restrict_ && l.cand_src && cert_min_n > 0 && (p0 + 1) / R >= cert_min_n;
                 const int64_t nmax = restrict_ ? (int64_t) g.cand_topk * g.cand_blk : clen_max;
                 const bool seg = nmax >= (int64_t) kTopkSegMin;
-                mix(((uint64_t) il << 2) | (restrict_ ? 2u : 0u) | (seg ? 1u : 0u));
+                mix(((uint64_t) il << 4) | (short_skip ? 8u : 0u) | (cert ? 4u : 0u) | (restrict_ ? 2u : 0u) |
+                    (seg ? 1u : 0u));
             }
         }
         mix(hf_mask);
@@ -37282,6 +37286,14 @@ struct Model::Impl {
         // (the candidates' chain or the plain one, as the caller checked the window's every run agreed)
         bool restrict_ = false;
         for (int t = 0; t < T; ++t) restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
+        static const bool short_dsa_skip = [] {
+            const char* e = ds4_env("DS4_SHORT_DSA_SKIP");
+            return e == nullptr || std::atoi(e) != 0;
+        }();
+        if (short_dsa_skip && clen_max <= g.ix_topk && !restrict_ && !index_check && !topk_check) {
+            topk(d.scores, ss, T, lim, nullptr, 0, 1, d.topk, (int) topk_stride(), s, &d.tks);
+            return true;
+        }
         // q's low-rank rows through the indexer (one job the window's rows; the runs' rows a slice each of the
         // same buffers), their finish with each row's own position
         if (!mv_s(s, {job(l.i_wq_b, d.qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err)) return false;
@@ -37329,7 +37341,22 @@ struct Model::Impl {
                 cand_blocks(d.scores, ss, T, cr, g.cand_blk, d.bm, (long long) bm_stride(), d.cand, (int) cand_stride(),
                             s);
             }
-            topk(d.scores, ss, T, lim, nullptr, 0, 1, d.topk, (int) topk_stride(), s, &d.tks);
+            static const bool l20_cert_topk = [] {
+                const char* e = ds4_env("DS4_L20_CERT_TOPK");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
+            bool all_restrict = l.cand_src && l20_cert_topk && g.cand_topk > g.ix_topk && g.cand_topk <= 2048 &&
+                                (g.cand_topk & (g.cand_topk - 1)) == 0 &&
+                                bm_stride() >= (size_t) g.cand_topk * (size_t) (g.cand_blk + 1);
+            const int cert_min_n = 2 * g.cand_topk * g.cand_blk;
+            if (all_restrict)
+                for (int t = 0; t < T; ++t) all_restrict = all_restrict && lim.n[t] >= cert_min_n;
+            if (all_restrict) {
+                topk_from_cand_blocks(d.scores, ss, T, lim, d.cand, (int) cand_stride(), g.cand_topk, g.cand_blk, d.bm,
+                                      (long long) bm_stride(), d.topk, (int) topk_stride(), s, &d.tks);
+            } else {
+                topk(d.scores, ss, T, lim, nullptr, 0, 1, d.topk, (int) topk_stride(), s, &d.tks);
+            }
         }
         return true;
     }
