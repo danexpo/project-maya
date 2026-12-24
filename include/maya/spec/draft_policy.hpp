@@ -72,14 +72,16 @@ public:
     /// E(k): the tokens a window of k drafts commits on average (1 + q[0] + .. + q[k - 1]).
     static double tokens(const double* q, int k);
     /// One window: its rows (1 + drafts), at most `cap` rows and n + 1, for drafts whose chain is q[0..n).
-    int window(const double* q, int n, int cap) const;
+    int window(const double* q, int n, int cap, bool causal = true) const;
     /// Several windows in one step (--parallel): rows[i] = 1 + window i's drafts (at most cap[i] rows and len[i]
     /// drafts), for the most tokens a millisecond in all at this policy's cost by the step's rows; `fixed_rows` rows
     /// that commit `fixed_tokens` go beside them (requests that do not draft, or keep their own cut); at most
     /// `max_rows` in all. The drafts go in the order they are likeliest to hold, across the windows, up to the step
-    /// size that pays best. q[i]: window i's chain.
+    /// size that pays best. q[i]: window i's chain. When `causal` is true (sampled requests), stopping is strictly
+    /// prefix-causal with zero lookahead so speculative sampling remains unbiased; greedy requests (`causal=false`)
+    /// may weigh every window size globally.
     void plan(const double* const* q, const int* len, const int* cap, int n, int max_rows, int fixed_rows,
-              double fixed_tokens, int* rows) const;
+              double fixed_tokens, int* rows, bool causal = true) const;
     /// After a round or step of the cost-aware window: its rows in all and its time (the drafting included).
     void observe_cost(int rows, double ms);
     /// After a block drafter's window: its drafts' confidences, how many were verified, how many held.

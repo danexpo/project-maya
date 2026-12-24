@@ -714,7 +714,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                 ++n;
             double q[maya::spec::DraftPolicy::kMaxT];
             dc->alone.chain(conf.data(), n, q);
-            keep = dc->alone.window(q, n, room) - 1;
+            keep = dc->alone.window(q, n, room, temperature > 0.0f) - 1;
         } else {
             if (cum_min < 0) cum_min = dspark_cum_default();
             float cum = 1.0f;
@@ -3313,7 +3313,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                 dc->alone.set_context(m.seq_pos(a.seq));
                                 const double* pq[1] = {qv.data()};
                                 int plen[1] = {nd}, pcap[1] = {room}, prow[1] = {1};
-                                dc->alone.plan(pq, plen, pcap, 1, m.verify_max(), 0, 0.0, prow);
+                                dc->alone.plan(pq, plen, pcap, 1, m.verify_max(), 0, 0.0, prow, a.r.temperature > 0.0f);
                                 pg.drafts.resize((size_t) std::max(0, prow[0] - 1));
                             } else {
                                 const float cmin = raw_cmin >= 0.0f ? raw_cmin : 0.5f;
@@ -3738,8 +3738,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     for (Act* a : need) ctx = std::max<int64_t>(ctx, m.seq_pos(a->seq));
                     sp->set_context(ctx);
                     std::vector<int> prow(pix.size(), 1);
+                    bool any_sampled = false;
+                    for (Act* a : need) any_sampled = any_sampled || a->r.temperature > 0.0f;
                     sp->plan(pq.data(), plen.data(), pcap.data(), (int) pix.size(), m.verify_max(), fixed_rows, fixed_tok,
-                             prow.data());
+                             prow.data(), any_sampled);
                     for (size_t j = 0; j < pix.size(); ++j) {
                         drafts[(size_t) pix[j]].resize((size_t) (prow[j] - 1));
                         any = any || prow[j] > 1;

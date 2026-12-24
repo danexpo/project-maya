@@ -2305,7 +2305,7 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool skip_combine) {
     static std::atomic<bool> fuse_q8_logged{false};
     bool fused_h = false;
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
-    else if (fuse_q8 && !mx_d && !lane_parity_on() && iq::gate_up_q8(ia, groups, a.T, sc->hq, sc->hd, s)) {
+    else if (fuse_q8 && !mx_d && !iq_q8k() && !lane_parity_on() && iq::gate_up_q8(ia, groups, a.T, sc->hq, sc->hd, s)) {
         fused_h = true;
         if (!fuse_q8_logged.exchange(true, std::memory_order_relaxed))
             std::fprintf(stderr, "ds4: DS4_IQ_FUSE_Q8=1 active (fused gate_up + SwiGLU + q8_1, NE<=5)\n");

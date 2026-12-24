@@ -196,7 +196,7 @@ double DraftPolicy::sample_cap(int rows) const {
 }
 
 void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, int n, int max_rows, int fixed_rows,
-                       double fixed_tokens, int* rows) const {
+                       double fixed_tokens, int* rows, bool causal) const {
     max_rows = std::min(max_rows, max_t_);
     std::vector<int> top((size_t) std::max(n, 0)), at((size_t) std::max(n, 0), 1);
     for (int i = 0; i < n; ++i) {
@@ -206,12 +206,45 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
     const int base = fixed_rows + n;
     if (base >= max_rows) return;   // (no row left for a draft)
 
+    if (!causal) {
+        // Greedy requests have no sampling distribution to bias: weigh every window size globally
+        // against row_ms(r) and probe unmeasured sizes when their drafts are confident.
+        std::vector<int> order;
+        double tok = fixed_tokens + n, best_v = tok / row_ms(base);
+        int best_r = base;
+        for (int r = base; r < max_rows;) {
+            int bi = -1;
+            double bq = -1.0;
+            for (int i = 0; i < n; ++i)
+                if (at[(size_t) i] - 1 < top[(size_t) i] && q[i][at[(size_t) i] - 1] > bq)
+                    bq = q[i][at[(size_t) i] - 1], bi = i;
+            if (bi < 0) break;
+            order.push_back(bi);
+            ++at[(size_t) bi];
+            tok += bq;
+            const double v = tok / row_ms(++r);
+            if (v > best_v) best_v = v, best_r = r;
+        }
+        const int planned = best_r - base;
+        for (int j = 0; j < planned; ++j) ++rows[order[(size_t) j]];
+        std::vector<int> probe(rows, rows + n);
+        for (int j = planned, r = best_r; j < (int) order.size(); ++j) {
+            const int i = order[(size_t) j];
+            if (q[i][probe[(size_t) i] - 1] < kTryOdds) break;
+            ++probe[(size_t) i];
+            if (unsure(++r)) {
+                std::copy(probe.begin(), probe.end(), rows);
+                return;
+            }
+        }
+        return;
+    }
+
     // Build a monotone non-decreasing cost curve c[base..max_rows] that depends solely on the
     // policy's measured cost table (never on draft confidences or lengths). Stopping at the first
     // candidate where tokens/c(r+1) <= tokens/c(r) (with at most one causal single-step probe into
     // an unsure size) never inspects any draft past the rejected candidate, guaranteeing zero
-    // speculative sampling bias under DS4_DSPARK_SAMPLE=1 while preserving real measured costs
-    // (avoiding lower-hull underestimates of small windows).
+    // speculative sampling bias under DS4_DSPARK_SAMPLE=1 while preserving real measured costs.
     double c[kMaxT + 1] = {};
     for (int r = base; r <= max_rows; ++r) c[r] = row_ms(r);
     for (int r = max_rows - 1; r >= base; --r) c[r] = std::min(c[r], c[r + 1]);
@@ -245,9 +278,9 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
     }
 }
 
-int DraftPolicy::window(const double* q, int n, int cap) const {
+int DraftPolicy::window(const double* q, int n, int cap, bool causal) const {
     int rows = 1;
-    plan(&q, &n, &cap, 1, kMaxT, 0, 0.0, &rows);
+    plan(&q, &n, &cap, 1, kMaxT, 0, 0.0, &rows, causal);
     return rows;
 }
 
