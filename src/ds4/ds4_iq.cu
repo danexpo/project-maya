@@ -133,28 +133,12 @@ __device__ __forceinline__ void load_tab(uint32_t* tab) {
 #else
 #define DS4_IQ_STRICT_FP 0
 #endif
-// Streaming weight loads: cold/one-shot IQ expert weight rows bypass L1/L2 (CUDA __ldcs) or
-// SLC/Infinity Cache (HIP __builtin_nontemporal_load) so streaming 384-expert weights does not
-// evict hot shared weights, activations, routers, and KV cache.
-__device__ __forceinline__ uint16_t ld_wt16(const uint8_t* p) {
-#if defined(MAYA_USE_HIP)
-    return __builtin_nontemporal_load(reinterpret_cast<const uint16_t*>(p));
-#else
-    return __ldcs(reinterpret_cast<const uint16_t*>(p));
-#endif
-}
-__device__ __forceinline__ uint32_t ld_wt32(const uint8_t* p) {
-#if defined(MAYA_USE_HIP)
-    return __builtin_nontemporal_load(reinterpret_cast<const uint32_t*>(p));
-#else
-    return __ldcs(reinterpret_cast<const uint32_t*>(p));
-#endif
-}
 __device__ __forceinline__ uint32_t ld2(const uint8_t* p) {   // 4 bytes from a 2-byte aligned address
-    return (uint32_t) ld_wt16(p) | ((uint32_t) ld_wt16(p + 2) << 16);
+    const uint16_t* q = (const uint16_t*) p;
+    return (uint32_t) q[0] | ((uint32_t) q[1] << 16);
 }
-__device__ __forceinline__ uint32_t ld4(const uint8_t* p) { return ld_wt32(p); }
-__device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(__ushort_as_half(ld_wt16(p))); }
+__device__ __forceinline__ uint32_t ld4(const uint8_t* p) { return *(const uint32_t*) p; }
+__device__ __forceinline__ float h2f(const uint8_t* p) { return __half2float(__ushort_as_half(*(const uint16_t*) p)); }
 // 7 sign bits (bits 0..6 of v) -> the 8 signs, bit 7 their parity (ggml's ksigns_iq2xs)
 __device__ __forceinline__ uint32_t ksigns8(uint32_t v) {
     v &= 127u;
@@ -217,12 +201,12 @@ __device__ __forceinline__ void iq1_load(const uint8_t* __restrict__ row, int kb
     const uint8_t* b = row + (size_t) (kb >> 3) * Ty<T>::B;
     if constexpr (T == kIQ1_S) {   // d, qs[32], qh[8] (u16: 4 x 3 index bits, the scale, the delta's sign)
         r.q4 = ld2(b + 2 + 4 * ib);
-        r.h = ld_wt16(b + 34 + 2 * ib);
-        r.s01 = ld_wt16(b);
+        r.h = *(const uint16_t*) (b + 34 + 2 * ib);
+        r.s01 = *(const uint16_t*) b;
         r.s23 = 0;
     } else {   // qs[32], qh[16] (a byte for two groups of 8), scales[8] (+ d's nibbles)
         r.q4 = ld4(b + 4 * ib);
-        r.h = ld_wt16(b + 32 + 2 * ib);
+        r.h = *(const uint16_t*) (b + 32 + 2 * ib);
         r.s01 = ld4(b + 48);
         r.s23 = ld4(b + 52);
     }
@@ -1180,17 +1164,10 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 // PAIR (RW 4): 8 lanes a row, each lane's sub-blocks in two sums - kb = lane, lane + 16, .. and lane + 8, lane + 24, ..,
 // the sums RW 2's lanes lane and lane + 8 make - added, then lanes_sum<4>: RW 2's tree (its xor-8 step that add), the
 // same bits as RW 2 with half the lanes a row (DS4 2304-wide down: 72 sub-blocks were 5 for lanes 0-7 and 4 for 8-15)
-// Fused gate_up + clamped SwiGLU + direct q8_1 (Q8K=false, 32 rows/CTA) or Q8_K (Q8K=true, 256 rows/CTA)
-// quantization. Q8K=true matches q8k_quant_kernel bit-for-bit (preserving GPU/CPU lane parity) and amortizes
-// the SMEM codebook load 32x per CTA instead of 4x.
-__device__ __forceinline__ int iq_q8k_nearest(float fval) {
-    const float val = __fadd_rn(fval, 12582912.0f);
-    int i;
-    memcpy(&i, &val, 4);
-    return (i & 0x007fffff) - 0x00400000;
-}
-
-template <int T, int NE, bool Q8K = false>
+// Fused gate_up + clamped SwiGLU + direct q8_1 quantization (32 contiguous rows per CTA, SMEM codebook amortized 4x).
+// Sequential sg/su decode prevents register overlap (0 B spill across NE=1..8); dedicated ne==1 fast path avoids
+// multi-entry loop/SMEM overhead for singleton picks (~75% of verify groups).
+template <int T, int NE>
 #if defined(MAYA_USE_HIP)
 __global__ void __launch_bounds__(kThreads) gate_up_q8_kernel(const Args a, int groups,
 #else
@@ -1200,13 +1177,9 @@ __global__ void __launch_bounds__(kThreads, 4) gate_up_q8_kernel(const Args a, i
                                                                  float* __restrict__ out_hd) {
     pdl_wait();
     pdl_trigger();
-    constexpr int kTileRows = Q8K ? 256 : 32;
-    constexpr int kPasses = kTileRows / 8;
     __shared__ __align__(16) uint32_t tab[kTabW<T, false>];
     __shared__ int es[NE], xr[NE];
-    __shared__ float sh_h[NE][kTileRows];
-    __shared__ float s_am[8];
-    __shared__ int s_at[8];
+    __shared__ float sh_h[NE][32];
     const int grp = (int) blockIdx.y, bx = (int) blockIdx.x;
     const uint8_t* blob;
     int m0, m1;
@@ -1227,9 +1200,9 @@ __global__ void __launch_bounds__(kThreads, 4) gate_up_q8_kernel(const Args a, i
         if (ne == 1) {
             const int x0 = xr[0];
 #pragma unroll 1
-            for (int p = 0; p < kPasses; ++p) {
+            for (int p = 0; p < 4; ++p) {
                 const int local_r = p * 8 + warp;
-                const int row = bx * kTileRows + local_r;
+                const int row = bx * 32 + local_r;
                 if (row >= a.n_ff) continue;
                 const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
                 const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
@@ -1255,9 +1228,9 @@ __global__ void __launch_bounds__(kThreads, 4) gate_up_q8_kernel(const Args a, i
             }
         } else if constexpr (NE > 1) {
 #pragma unroll 1
-            for (int p = 0; p < kPasses; ++p) {
+            for (int p = 0; p < 4; ++p) {
                 const int local_r = p * 8 + warp;
-                const int row = bx * kTileRows + local_r;
+                const int row = bx * 32 + local_r;
                 if (row >= a.n_ff) continue;
                 const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
                 const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
@@ -1302,53 +1275,15 @@ __global__ void __launch_bounds__(kThreads, 4) gate_up_q8_kernel(const Args a, i
             }
         }
         __syncthreads();
-        if constexpr (Q8K) {
-            const int j = (int) threadIdx.x;
-            for (int i = 0; i < ne; ++i) {
-                const float v = sh_h[i][j];
-                float am = fabsf(v);
-                int ix = j;
+        if (warp < ne) {
+            const float v = sh_h[warp][lane];
+            float am = fabsf(v);
 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) {
-                    const float oa = __shfl_xor_sync(0xffffffffu, am, o);
-                    const int oi = __shfl_xor_sync(0xffffffffu, ix, o);
-                    if (oa > am || (oa == am && oi < ix)) am = oa, ix = oi;
-                }
-                if (lane == 0) s_am[warp] = am, s_at[warp] = ix;
-                __syncthreads();
-                if (j == 0) {
-                    for (int k = 1; k < 8; ++k)
-                        if (s_am[k] > s_am[0] || (s_am[k] == s_am[0] && s_at[k] < s_at[0]))
-                            s_am[0] = s_am[k], s_at[0] = s_at[k];
-                }
-                __syncthreads();
-                const float amax = s_am[0];
-                int8_t qv = 0;
-                float dv = 0.0f;
-                if (amax > 0.0f) {
-                    const float mx = sh_h[i][s_at[0]];
-                    const float iscale = __fdiv_rn(-127.0f, mx);
-                    qv = (int8_t) min(127, iq_q8k_nearest(__fmul_rn(iscale, v)));
-                    dv = __fdiv_rn(1.0f, iscale);
-                }
-                const int e = es[i];
-                out_hq[(size_t) e * a.n_ff + (size_t) bx * 256 + (size_t) j] = qv;
-                if (lane == 0) out_hd[(size_t) e * (a.n_ff / 32) + (size_t) bx * 8 + (size_t) warp] = dv;
-                __syncthreads();
-            }
-        } else {
-            (void) s_am;
-            (void) s_at;
-            if (warp < ne) {
-                const float v = sh_h[warp][lane];
-                float am = fabsf(v);
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-                const float sc = am / 127.0f;
-                const int e = es[warp];
-                out_hq[(size_t) e * a.n_ff + (size_t) bx * 32 + lane] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
-                if (lane == 0) out_hd[(size_t) e * (a.n_ff / 32) + bx] = sc;
-            }
+            for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+            const float sc = am / 127.0f;
+            const int e = es[warp];
+            out_hq[(size_t) e * a.n_ff + (size_t) bx * 32 + lane] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+            if (lane == 0) out_hd[(size_t) e * (a.n_ff / 32) + bx] = sc;
         }
     }
 }
@@ -3452,37 +3387,28 @@ bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s) {
     return true;
 }
 
-bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cudaStream_t s, bool q8k) {
-    const int align = q8k ? 256 : 32;
-    if (a.act != 0 || (a.tu != 0 && a.tg != a.tu) || !k_whole(a.n_embd, 0, a.tg, a.tu, 0) || a.n_ff % align != 0 ||
-        ne_max < 1 || hq == nullptr || hd == nullptr)
+bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cudaStream_t s) {
+    if (a.act != 0 || (a.tu != 0 && a.tg != a.tu) || a.n_ff % 32 != 0 || ne_max < 1 || ne_max > 5 || hq == nullptr ||
+        hd == nullptr)
         return false;
-    // gate_up_q8_kernel tiles arbitrary group sizes via `for (mm = m0; mm < m1; mm += NE)`, and singleton
-    // expert groups (~75% of verify windows) hit the dedicated ne==1 fast path even when window T > 5.
-    const int tile_ne = ne_max > 5 ? 5 : ne_max;
-    const dim3 grid((unsigned) (a.n_ff / align), (unsigned) groups);
-#define GUQ8_NE_Q(T, Q)                                                                                                 \
+    const dim3 grid((unsigned) (a.n_ff / 32), (unsigned) groups);
+#define GUQ8_NE(T)                                                                                                      \
     do {                                                                                                                \
-        if (tile_ne <= 1) pdl_launch((gate_up_q8_kernel<T, 1, Q>), grid, kThreads, 0, s, a, groups, hq, hd);            \
-        else if (tile_ne == 2) pdl_launch((gate_up_q8_kernel<T, 2, Q>), grid, kThreads, 0, s, a, groups, hq, hd);       \
-        else if (tile_ne == 3) pdl_launch((gate_up_q8_kernel<T, 3, Q>), grid, kThreads, 0, s, a, groups, hq, hd);       \
-        else if (tile_ne == 4) pdl_launch((gate_up_q8_kernel<T, 4, Q>), grid, kThreads, 0, s, a, groups, hq, hd);       \
-        else pdl_launch((gate_up_q8_kernel<T, 5, Q>), grid, kThreads, 0, s, a, groups, hq, hd);                         \
+        if (ne_max <= 1) pdl_launch(gate_up_q8_kernel<T, 1>, grid, kThreads, 0, s, a, groups, hq, hd);                  \
+        else if (ne_max == 2) pdl_launch(gate_up_q8_kernel<T, 2>, grid, kThreads, 0, s, a, groups, hq, hd);             \
+        else if (ne_max == 3) pdl_launch(gate_up_q8_kernel<T, 3>, grid, kThreads, 0, s, a, groups, hq, hd);             \
+        else if (ne_max == 4) pdl_launch(gate_up_q8_kernel<T, 4>, grid, kThreads, 0, s, a, groups, hq, hd);             \
+        else pdl_launch(gate_up_q8_kernel<T, 5>, grid, kThreads, 0, s, a, groups, hq, hd);                               \
         return true;                                                                                                    \
     } while (0)
-#define GUQ8_NE(T) do { if (q8k) GUQ8_NE_Q(T, true); else GUQ8_NE_Q(T, false); } while (0)
     switch (a.tg) {
         case kIQ2_XXS: GUQ8_NE(kIQ2_XXS);
         case kIQ2_XS:  GUQ8_NE(kIQ2_XS);
         case kIQ2_S:   GUQ8_NE(kIQ2_S);
-        case kIQ3_XXS: GUQ8_NE(kIQ3_XXS);
-        case kIQ3_S:   GUQ8_NE(kIQ3_S);
         case kIQ1_S:   GUQ8_NE(kIQ1_S);
-        case kIQ1_M:   GUQ8_NE(kIQ1_M);
         default: return false;
     }
 #undef GUQ8_NE
-#undef GUQ8_NE_Q
 }
 
 bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {

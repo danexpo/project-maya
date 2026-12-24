@@ -206,48 +206,20 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
     const int base = fixed_rows + n;
     if (base >= max_rows) return;   // (no row left for a draft)
 
-    // Build a globally convex, non-decreasing cost curve hull[base..max_rows] that depends
-    // solely on the policy's cost table (never on draft confidences or lengths):
-    //   1. Over [base, hi_meas] (up to the largest measured size), take the lower convex hull
-    //      of monotone-clamped row_ms(r).
-    //   2. Beyond hi_meas (unmeasured kShape extrapolations), clamp marginal slope >= previous
-    //      slope so unmeasured guesses never pull down the measured convex hull.
-    // Because hull is convex and candidate survival probabilities are non-increasing,
-    // expected-tokens/ms is unimodal and stopping at the first decline is strictly causal
-    // (preventing speculative sampling bias under DS4_DSPARK_SAMPLE=1).
-    int hi_meas = base;
-    for (int r = base; r <= max_rows; ++r)
-        if (cost_n_[(size_t) band_][r] > 0) hi_meas = r;
-    double raw[kMaxT + 1] = {};
-    for (int r = base; r <= hi_meas; ++r) raw[r] = row_ms(r);
-    for (int r = hi_meas - 1; r >= base; --r) raw[r] = std::min(raw[r], raw[r + 1]);
-    int hv[kMaxT + 1];
-    int hn = 0;
-    for (int r = base; r <= hi_meas; ++r) {
-        while (hn >= 2) {
-            const int a = hv[hn - 2], b = hv[hn - 1];
-            if ((raw[b] - raw[a]) * (double) (r - b) > (raw[r] - raw[b]) * (double) (b - a)) --hn;
-            else break;
-        }
-        hv[hn++] = r;
-    }
-    double hull[kMaxT + 1] = {};
-    for (int hi = 0; hi < hn - 1; ++hi) {
-        const int a = hv[hi], b = hv[hi + 1];
-        for (int r = a; r <= b; ++r)
-            hull[r] = raw[a] + (raw[b] - raw[a]) * (double) (r - a) / (double) (b - a);
-    }
-    hull[hv[hn - 1]] = raw[hv[hn - 1]];
-    for (int r = hi_meas + 1; r <= max_rows; ++r) {
-        const double prev_slope = (r - 1 > base) ? (hull[r - 1] - hull[r - 2]) : 0.0;
-        hull[r] = std::max(row_ms(r), hull[r - 1] + prev_slope);
-    }
+    // Build a monotone non-decreasing cost curve c[base..max_rows] that depends solely on the
+    // policy's measured cost table (never on draft confidences or lengths). Stopping at the first
+    // candidate where tokens/c(r+1) <= tokens/c(r) (with at most one causal single-step probe into
+    // an unsure size) never inspects any draft past the rejected candidate, guaranteeing zero
+    // speculative sampling bias under DS4_DSPARK_SAMPLE=1 while preserving real measured costs
+    // (avoiding lower-hull underestimates of small windows).
+    double c[kMaxT + 1] = {};
+    for (int r = base; r <= max_rows; ++r) c[r] = row_ms(r);
+    for (int r = max_rows - 1; r >= base; --r) c[r] = std::min(c[r], c[r + 1]);
 
-    // Single strictly causal greedy pass: advance while tokens/hull_cost improves, or
-    // take at most one immediate probe step into an unsure size when its draft likely holds.
-    // Never look past the first rejected candidate.
+    // Single strictly causal greedy pass: advance while tokens/cost improves, or take at most one
+    // immediate probe step into an unsure size when its draft likely holds.
     double tok = fixed_tokens + n;
-    double cur_v = tok / hull[base];
+    double cur_v = tok / c[base];
     for (int r = base; r < max_rows; ++r) {
         int bi = -1;
         double bq = -1.0;
@@ -256,7 +228,7 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
                 bq = q[i][at[(size_t) i] - 1], bi = i;
         if (bi < 0) break;
         const double next_tok = tok + bq;
-        const double next_v = next_tok / hull[r + 1];
+        const double next_v = next_tok / c[r + 1];
         if (next_v > cur_v) {
             ++at[(size_t) bi];
             ++rows[bi];

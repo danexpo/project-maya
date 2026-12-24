@@ -81,7 +81,7 @@ struct Args {
 static_assert(sizeof(Args) == 144, "Args must have no implicit padding bytes");
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
-bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cudaStream_t s, bool q8k = false);
+bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cudaStream_t s);
 /// grid (n_embd / 8, groups): part of every entry.
 bool down(const Args& a, int groups, int ne_max, cudaStream_t s);
 
