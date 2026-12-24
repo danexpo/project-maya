@@ -8571,8 +8571,9 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
     if (n <= 0 || T < 1 || T > kWin) return false;
     if (!index_rows_ok() || index_sm120a_want(kfmt, n, T, true)) return false;
     const dim3 grid(cdiv(n, kThreads), T);
+    const bool tc = index_tc_env_val() != 0;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    if (kfmt == kKvFp4p && heads == 32 && hd == 128 && !lim.tree_on && ((uintptr_t) q & 15u) == 0 &&
+    if (tc && kfmt == kKvFp4p && heads == 32 && hd == 128 && !lim.tree_on && ((uintptr_t) q & 15u) == 0 &&
         index_dp4a_want()) {
         bool aligned = true;
         for (int t = 0; t < T; ++t) aligned = aligned && (((uintptr_t) k_rows.p[t] & 15u) == 0);
@@ -8583,7 +8584,7 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
         }
     }
 #elif defined(MAYA_USE_HIP)
-    if (kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32 && !lim.tree_on && index_sdot4_want()) {
+    if (tc && kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32 && !lim.tree_on && index_sdot4_want()) {
         const size_t sdot_smem = (size_t) (heads * (hd / 4 + hd / 32) + heads) * sizeof(float);
         pdl_launch(index_score_sdot4_kernel<128>, grid, kThreads, sdot_smem, s, q, w, nullptr, k_rows, 1, heads, n,
                    cand, cand_stride, blk, lim, out, out_stride);

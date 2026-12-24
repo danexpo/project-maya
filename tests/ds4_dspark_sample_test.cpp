@@ -474,6 +474,177 @@ void check_block_verify(Rng& rng) {
           e_tok_wise);
     std::printf("  %-52s ok (max_err=%.2e, E[tok] %.4f vs %.4f)\n", "joint block verify (exact 3-token law)", max_err,
                 e_tok_block, e_tok_wise);
+
+    // 2. Multi-round RNG independence regression (bug-sweep P0-1):
+    //    Simulate multi-round joint block verification with Philox-style keyed RNG where the draft key mixes
+    //    the round's base counter into the seed (draft_round_seed) instead of reusing absolute positions.
+    //    Verifies unbiased target joint distribution across consecutive rounds on:
+    //    (a) a 3-token, 4-draft chain (5 emitted positions, P(token 0) == 0.500 throughout)
+    //    (b) a 2-draft chain where reusing discarded suffix draws previously caused 0% probability on valid pairs.
+    auto splitmix = [](uint64_t x) -> uint64_t {
+        x += 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        return x ^ (x >> 31);
+    };
+    // Exact host mirror of sampler.cu's Philox 4x32-10 uniform generator.
+    auto keyed_u = [](uint64_t seed, uint64_t counter) -> float {
+        uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
+        uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
+        for (int i = 0; i < 10; ++i) {
+            const uint64_t p0 = (uint64_t) 0x9E3779B9u * c0;
+            const uint64_t p1 = (uint64_t) 0xBB67AE85u * c2;
+            const uint32_t n0 = (uint32_t) (p1 >> 32) ^ c1 ^ (uint32_t) i;
+            const uint32_t n1 = (uint32_t) p1;
+            const uint32_t n2 = (uint32_t) (p0 >> 32) ^ c3;
+            const uint32_t n3 = (uint32_t) p0;
+            c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        }
+        return (float) (c0 >> 8) * (1.0f / 16777216.0f);
+    };
+    constexpr uint64_t kDraftKey = 0x64726166745f7131ull;
+    constexpr uint64_t kAcceptKey = 0x517cc1b727220a95ull;
+    constexpr uint64_t kResidKey = 0x94d049bb133111ebull;
+    constexpr uint64_t kPlainKey = 0ull;
+
+    auto run_block_round = [&](const std::vector<Kept>& tgt_rows, const std::vector<Kept>& drf_rows, int n_drafts,
+                               uint64_t seed, uint64_t base_ctr, int prev_tok, std::vector<int>& emitted) {
+        const uint64_t dseed = seed ^ splitmix(base_ctr);
+        std::vector<int> ds((size_t) n_drafts);
+        std::vector<Kept> qs((size_t) n_drafts);
+        std::vector<Kept> ps((size_t) n_drafts + 1);
+        int cur = prev_tok;
+        for (int i = 0; i < n_drafts; ++i) {
+            qs[(size_t) i] = drf_rows[(size_t) cur];
+            ds[(size_t) i] = draw(qs[(size_t) i], keyed_u(dseed ^ kDraftKey, (uint64_t) i));
+            ps[(size_t) i] = tgt_rows[(size_t) cur];
+            cur = ds[(size_t) i];
+        }
+        ps[(size_t) n_drafts] = tgt_rows[(size_t) cur];
+
+        std::vector<double> r((size_t) n_drafts + 1, 1.0);
+        for (int i = 0; i < n_drafts; ++i) {
+            const double qd = prob_of(qs[(size_t) i], ds[(size_t) i]);
+            const double pd = prob_of(ps[(size_t) i], ds[(size_t) i]);
+            r[(size_t) i + 1] = qd > 0.0 ? std::min(1.0, r[(size_t) i] * (pd / qd)) : 0.0;
+        }
+        const uint64_t acc_key = seed ^ kAcceptKey ^ (base_ctr * 0x9e3779b97f4a7c15ull);
+        const uint64_t res_key = seed ^ kResidKey ^ (base_ctr * 0xbf58476d1ce4e5b9ull);
+        int m = 0;
+        for (int i = n_drafts; i >= 1; --i) {
+            double hi = 0.0;
+            if (i == n_drafts) {
+                hi = r[(size_t) n_drafts];
+            } else {
+                double z = 0.0;
+                for (size_t k = 0; k < ps[(size_t) i].ids.size(); ++k)
+                    z += std::max(0.0, r[(size_t) i] * ps[(size_t) i].p[k] - prob_of(qs[(size_t) i], ps[(size_t) i].ids[k]));
+                const double denom = z + (1.0 - r[(size_t) i]);
+                hi = (denom > 0.0 && z > 0.0) ? (z / denom) : 0.0;
+            }
+            const float u = keyed_u(acc_key, (uint64_t) i);
+            if ((double) u < hi) {
+                m = i;
+                break;
+            }
+        }
+        for (int i = 0; i < m; ++i) emitted.push_back(ds[(size_t) i]);
+        if (m == n_drafts) {
+            emitted.push_back(draw(ps[(size_t) n_drafts], keyed_u(seed ^ kPlainKey, base_ctr + (uint64_t) n_drafts)));
+        } else {
+            double z = 0.0;
+            std::vector<double> res(ps[(size_t) m].ids.size(), 0.0);
+            for (size_t k = 0; k < ps[(size_t) m].ids.size(); ++k) {
+                const double v = r[(size_t) m] * ps[(size_t) m].p[k] - prob_of(qs[(size_t) m], ps[(size_t) m].ids[k]);
+                z += res[k] = v > 0.0 ? v : 0.0;
+            }
+            const float u = keyed_u(res_key, (uint64_t) m);
+            if (!(z > 0.0)) {
+                emitted.push_back(draw(ps[(size_t) m], u));
+            } else {
+                double cum = 0.0;
+                int pick = ps[(size_t) m].ids.back();
+                for (size_t k = 0; k < ps[(size_t) m].ids.size(); ++k) {
+                    if (res[k] <= 0.0) continue;
+                    pick = ps[(size_t) m].ids[k];
+                    cum += res[k] / z;
+                    if ((double) u < cum) break;
+                }
+                emitted.push_back(pick);
+            }
+        }
+    };
+
+    // (a) 3-token, 4-draft multi-round test (true marginal P(tok 0) == 0.500 at every position 0..4)
+    {
+        const Kept p_row{{0, 1, 2}, {0.5, 0.3, 0.2}};
+        const Kept q_row{{0, 1, 2}, {0.2, 0.5, 0.3}};
+        const std::vector<Kept> tgt_rows(3, p_row), drf_rows(3, q_row);
+        const long trials = 250000 * test_scale();
+        long c0[5] = {};
+        double tot_rounds = 0.0, tot_toks = 0.0;
+        for (long tr = 0; tr < trials; ++tr) {
+            const uint64_t seed = 0x100000000ull + (uint64_t) tr;
+            std::vector<int> out;
+            out.reserve(8);
+            uint64_t ctr = 0;
+            int prev = 0;
+            while (out.size() < 5) {
+                const size_t before = out.size();
+                run_block_round(tgt_rows, drf_rows, 4, seed, ctr, prev, out);
+                ctr += (uint64_t) (out.size() - before);
+                prev = out.back();
+                tot_rounds += 1.0;
+                tot_toks += (double) (out.size() - before);
+            }
+            for (int pos = 0; pos < 5; ++pos)
+                if (out[(size_t) pos] == 0) ++c0[pos];
+        }
+        double worst_z = 0.0;
+        for (int pos = 0; pos < 5; ++pos) {
+            const double f = (double) c0[pos] / (double) trials;
+            const double se = std::sqrt(0.25 / (double) trials);
+            const double z = std::fabs(f - 0.5) / se;
+            worst_z = std::max(worst_z, z);
+            CHECK(z < 5.0, "multi-round block verify pos %d: P(0)=%.5f vs 0.50000 (z=%.2f)", pos, f, z);
+        }
+        std::printf("  %-52s ok (worst z=%.2f, %.2f tok/round)\n", "joint block verify (multi-round RNG independence)",
+                    worst_z, tot_toks / tot_rounds);
+    }
+    // (b) 2-draft state-dependent chain (pair (1, 0) has exact prob 0.25; reused-RNG bug drove it to 0)
+    {
+        const Kept p_a{{0, 1}, {0.5, 0.5}};
+        const Kept q_a{{0, 1}, {0.8, 0.2}};
+        const Kept p_b{{0, 1}, {0.5, 0.5}};
+        const Kept q_b{{0, 1}, {0.2, 0.8}};
+        const std::vector<Kept> tgt_rows = {p_a, p_b}, drf_rows = {q_a, q_b};
+        const long trials = 200000 * test_scale();
+        long pairs[4] = {};
+        for (long tr = 0; tr < trials; ++tr) {
+            const uint64_t seed = 0x200000000ull + (uint64_t) tr;
+            std::vector<int> out;
+            out.reserve(6);
+            uint64_t ctr = 0;
+            int prev = 0;
+            while (out.size() < 2) {
+                const size_t before = out.size();
+                run_block_round(tgt_rows, drf_rows, 2, seed, ctr, prev, out);
+                ctr += (uint64_t) (out.size() - before);
+                prev = out.back();
+            }
+            ++pairs[out[0] * 2 + out[1]];
+        }
+        double worst_z = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            const double f = (double) pairs[k] / (double) trials;
+            const double se = std::sqrt(0.25 * 0.75 / (double) trials);
+            const double z = std::fabs(f - 0.25) / se;
+            worst_z = std::max(worst_z, z);
+            CHECK(z < 5.0, "multi-round 2-draft pair %d: %.5f vs 0.25000 (z=%.2f)", k, f, z);
+        }
+        std::printf("  %-52s ok (worst z=%.2f across all 4 pairs)\n", "joint block verify (multi-round 2-draft chain)",
+                    worst_z);
+    }
 }
 
 }  // namespace

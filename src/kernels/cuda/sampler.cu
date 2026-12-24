@@ -610,6 +610,7 @@ __global__ void sampler_block_verify_kernel(const SpecList* __restrict__ p_list,
     };
     auto draw_plain = [](const SpecList& s, float u) -> int {
         const int sn = s.n < KMAX ? s.n : KMAX;
+        if (sn <= 0) return 0;
         double cum = 0.0;
         int pick = s.ids[sn - 1];
         for (int j = 0; j < sn; ++j) {
@@ -694,7 +695,11 @@ __global__ void sampler_block_verify_kernel(const SpecList* __restrict__ p_list,
 void sample_verify_block(const float* logits, int n_drafts, int n_vocab, const SamplerParams& p, const SpecList* q,
                          const int* draft, SpecList* p_scratch, int* out, void* stream,
                          const int* history, int history_len) {
-    if (n_drafts <= 0) return;
+    if (n_drafts < 0) return;
+    if (n_drafts > 32) {
+        std::fprintf(stderr, "maya sampler: sample_verify_block n_drafts=%d exceeds max 32\n", n_drafts);
+        std::abort();
+    }
     const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
     spec_check("sample_verify_block", n_drafts + 1, n_vocab, p, pen);
     const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;

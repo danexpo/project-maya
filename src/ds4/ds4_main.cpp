@@ -3277,14 +3277,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             bool tried = false;
             std::vector<int> drafts;
             std::vector<float> confs;
-            double t0 = 0.0;
         };
         std::deque<PipeGroup> pipe_q;   // in flight, oldest first (two at most)
         const int pipe_min = std::max(2, env_count("MAYA_DS4_PIPE_MIN", 4));
         const auto pipe_put = [&](const std::vector<Act*>& grp) -> bool {
             PipeGroup pg;
             pg.slot = pipe_q.empty() ? 0 : pipe_q.back().slot ^ 1;
-            pg.t0 = now_ms();
             if (grp.size() == 1 && m.pipe_spec_ready()) {
                 Act& a = *grp[0];
                 const bool cl = close_think(a);
@@ -3528,7 +3526,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const size_t h = need.size() / 2;
                     const std::vector<Act*> ga(need.begin(), need.begin() + (long) h);
                     const std::vector<Act*> gb(need.begin() + (long) h, need.end());
-                    if (pipe_put(ga) && pipe_put(gb)) pipe_take();
+                    if (!pipe_put(ga)) {
+                        for (Act* a : gb) a->held = true;   // already emitted T lines: hold for next turn
+                        pipe_drain();
+                        return;
+                    }
+                    if (pipe_put(gb)) pipe_take();
                     else pipe_drain();
                     return;
                 }

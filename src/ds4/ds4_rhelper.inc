@@ -15,7 +15,7 @@
         int il, T;
         unsigned seq, pad;
     };
-    static constexpr unsigned kRhMagic = 0x4d524831u;   // "MRH1"
+    static constexpr unsigned kRhMagic = 0x4d524832u;   // "MRH2" (kRing=256 layout)
     static constexpr size_t kRhJobs = 4096;
     bool rh_lead = false, rh_serve = false;
     // DS4_RHELPER_COLD=1 (the lead, with a helper that lists its VRAM experts - DS4_RHELPER_HOT=1 there): a lead whose
