@@ -44,6 +44,7 @@
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
 #include "ds4_draft_q.hpp"          // (DS4_DSPARK_SAMPLE with --parallel: which q a conversation's drafts were drawn from)
 #include "ds4_lt.hpp"
+#include "ds4_eplb.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_mtp_cache.hpp"
@@ -3484,6 +3485,26 @@ struct Model::Impl {
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
     // expert, after its experts (the streamed ones' waits for their reads in it); printed after the run
     bool prof_chunk = false;
+    // DS4_EP_TRACE / DS4_EP_TRACE_OUT: optional per-step routed expert trace for co-activation-aware EPLB placement.
+    maya::ds4::EpTrace ep_trace;
+    std::FILE* ep_trace_fp = nullptr;
+    std::mutex ep_trace_mu;
+    std::vector<int> ep_trace_steps;
+    int ep_trace_max = 4096;
+    int ep_trace_writes = 0;
+    void ep_trace_record(int il, const int* ids, int k) {
+        if (ep_trace_fp == nullptr || il < 0 || il >= g.nl || k <= 0 || k > kPicks) return;
+        std::lock_guard<std::mutex> lk(ep_trace_mu);
+        if (ep_trace_fp == nullptr || (size_t) il >= ep_trace_steps.size() || ep_trace_steps[(size_t) il] >= ep_trace_max)
+            return;
+        uint16_t rec[2 + kPicks];
+        rec[0] = (uint16_t) il;
+        rec[1] = (uint16_t) k;
+        for (int i = 0; i < k; ++i) rec[2 + i] = (uint16_t) std::max(0, ids[i]);
+        std::fwrite(rec, sizeof(uint16_t), (size_t) (2 + k), ep_trace_fp);
+        ++ep_trace_steps[(size_t) il];
+        if ((++ep_trace_writes & 255) == 0) std::fflush(ep_trace_fp);
+    }
     double cprof_ms[8] = {};   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
                                // sparse attention - 1 then its output's projections)
     double hprof_ms[8] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
@@ -3693,6 +3714,14 @@ struct Model::Impl {
     }
 
     ~Impl() {
+        {
+            std::lock_guard<std::mutex> lk(ep_trace_mu);
+            if (ep_trace_fp != nullptr) {
+                std::fflush(ep_trace_fp);
+                std::fclose(ep_trace_fp);
+                ep_trace_fp = nullptr;
+            }
+        }
 #if !defined(MAYA_USE_HIP)
         if (mtp_graph_exec != nullptr) {
             cudaGraphExecDestroy(mtp_graph_exec);
@@ -13742,6 +13771,40 @@ struct Model::Impl {
             double bytes = 0;
         } fit_note;
         if (recent_fit > 0 && o.verbose) std::fprintf(stderr, "ds4: DS4_RECENT_FIT=%d, each layer:\n", recent_fit);
+        const maya::ds4::EpPolicy ep_pol_req = maya::ds4::parse_ep_policy(ds4_env("DS4_EP_POLICY"));
+        if (const char* tf = ds4_env("DS4_EP_TRACE"); tf != nullptr && *tf) {
+            std::string terr;
+            if (maya::ds4::load_ep_trace(tf, g.nl, g.n_exp, ep_trace, terr)) {
+                int min_s = 1 << 30, max_s = 0;
+                for (const auto& tl : ep_trace.layers) {
+                    min_s = std::min(min_s, tl.n_steps);
+                    max_s = std::max(max_s, tl.n_steps);
+                }
+                std::fprintf(stderr, "ds4: loaded EP routing trace %s (%d layers, %d..%d steps/layer)\n", tf,
+                             ep_trace.n_layers, min_s == (1 << 30) ? 0 : min_s, max_s);
+            } else {
+                std::fprintf(stderr, "ds4: WARNING - %s; falling back to profile-weighted EP placement\n", terr.c_str());
+            }
+        }
+        if (const char* to = ds4_env("DS4_EP_TRACE_OUT"); to != nullptr && *to) {
+            if (const char* mx = ds4_env("DS4_EP_TRACE_MAX"); mx != nullptr && *mx)
+                ep_trace_max = std::max(1, std::atoi(mx));
+            ep_trace_fp = std::fopen(to, "wb");
+            if (ep_trace_fp != nullptr) {
+                const char magic[4] = {'E', 'P', 'T', 'R'};
+                const uint32_t hdr[3] = {1u, (uint32_t) g.nl, (uint32_t) g.n_exp};
+                std::fwrite(magic, 1, 4, ep_trace_fp);
+                std::fwrite(hdr, sizeof(uint32_t), 3, ep_trace_fp);
+                std::fflush(ep_trace_fp);
+                ep_trace_steps.assign((size_t) g.nl, 0);
+                std::fprintf(stderr, "ds4: recording EP routing trace to %s (max %d steps/layer)\n", to, ep_trace_max);
+            } else {
+                std::fprintf(stderr, "ds4: WARNING - cannot open DS4_EP_TRACE_OUT=%s for writing\n", to);
+            }
+        }
+        int ep_placed_layers = 0;
+        double ep_wlb_sum = 0.0, ep_slb_sum = 0.0, ep_rr_slb_sum = 0.0;
+        int ep_slb_n = 0;
         std::vector<bool> dev_tight(devs.size(), false);
         for (Layer& l : L) {
             // the hottest experts of the profile first, then by index
@@ -13842,24 +13905,30 @@ struct Model::Impl {
                 l.ep_owner.assign((size_t) l.n_exp, (int8_t) -1);
                 l.ep_lslot.assign((size_t) l.n_exp, -1);
                 const std::vector<double> ew = ep_weights_cfg(l.nm);
-                int assigned[8] = {};
-                for (int i = 0; i < l.n_vram; ++i) {
-                    const int e = order[(size_t) i];
-                    int best_m = -1;
-                    double best_r = 1e300;
-                    for (int m = 0; m < l.nm; ++m) {
-                        if (assigned[m] >= cap_m[m] || ew[(size_t) m] <= 0.0) continue;
-                        const double r = (double) (assigned[m] + 1) / ew[(size_t) m];
-                        if (r < best_r) {
-                            best_r = r;
-                            best_m = m;
-                        }
-                    }
-                    if (best_m < 0) break;
-                    l.ep_owner[(size_t) e] = (int8_t) best_m;
-                    l.ep_lslot[(size_t) e] = assigned[best_m];
-                    l.slot[(size_t) e] = l.ep_beg[best_m] + assigned[best_m];
-                    ++assigned[best_m];
+                std::vector<double> pw((size_t) l.n_exp, 0.0);
+                for (int e = 0; e < l.n_exp; ++e) pw[(size_t) e] = (double) p[e];
+                const maya::ds4::EpTraceLayer* tl =
+                    (l.il >= 0 && l.il < ep_trace.n_layers && ep_trace.layers[(size_t) l.il].n_steps > 0)
+                        ? &ep_trace.layers[(size_t) l.il]
+                        : nullptr;
+                const maya::ds4::EpPlanResult ep_plan = maya::ds4::plan_ep_layer(
+                    l.n_exp, l.n_vram, l.nm, cap_m, ew.data(), order.data(), pw.data(), tl, ep_pol_req);
+                l.ep_owner = ep_plan.owner;
+                l.ep_lslot = ep_plan.lslot;
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const int m = (int) l.ep_owner[(size_t) e];
+                    if (m >= 0 && m < l.nm && l.ep_lslot[(size_t) e] >= 0)
+                        l.slot[(size_t) e] = l.ep_beg[m] + l.ep_lslot[(size_t) e];
+                }
+                ++ep_placed_layers;
+                ep_wlb_sum += ep_plan.weighted_imbalance;
+                if (tl != nullptr && ep_plan.step_imbalance > 0.0) {
+                    const auto rr_ref = maya::ds4::plan_ep_layer(
+                        l.n_exp, l.n_vram, l.nm, cap_m, ew.data(), order.data(), pw.data(), tl,
+                        maya::ds4::EpPolicy::RoundRobin);
+                    ep_slb_sum += ep_plan.step_imbalance;
+                    ep_rr_slb_sum += rr_ref.step_imbalance;
+                    ++ep_slb_n;
                 }
                 l.heat.assign((size_t) l.n_exp, 0.0f);
                 {
@@ -14175,6 +14244,22 @@ struct Model::Impl {
                 if (x.vram_tab == nullptr) continue;   // (a part server: a layer it does not run)
                 cudaSetDevice(devs[(size_t) x.dev].id);
                 CK(cudaMemcpy(x.vram_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
+            }
+        }
+        if (ep_placed_layers > 0) {
+            const maya::ds4::EpPolicy eff_pol =
+                ep_pol_req == maya::ds4::EpPolicy::Auto
+                    ? (ep_slb_n > 0 ? maya::ds4::EpPolicy::BatchGreedy : maya::ds4::EpPolicy::Weighted)
+                    : (ep_pol_req == maya::ds4::EpPolicy::BatchGreedy && ep_slb_n == 0 ? maya::ds4::EpPolicy::Weighted
+                                                                                       : ep_pol_req);
+            if (ep_slb_n > 0) {
+                std::fprintf(stderr,
+                             "ds4: EP placement (%s): %d layers, weighted_lb=%.3f, trace step_lb=%.3f (rr=%.3f)\n",
+                             maya::ds4::ep_policy_name(eff_pol), ep_placed_layers, ep_wlb_sum / ep_placed_layers,
+                             ep_slb_sum / ep_slb_n, ep_rr_slb_sum / ep_slb_n);
+            } else {
+                std::fprintf(stderr, "ds4: EP placement (%s): %d layers, weighted_lb=%.3f\n",
+                             maya::ds4::ep_policy_name(eff_pol), ep_placed_layers, ep_wlb_sum / ep_placed_layers);
             }
         }
         if (recent_fit > 0) {
@@ -24467,6 +24552,7 @@ struct Model::Impl {
                             }
                         }
                     }
+                    if (ep_trace_fp != nullptr && !l.mtp) ep_trace_record(l.il, r.ids[t], l.k_exp);
                     for (int i = 0; i < l.k_exp; ++i) {
                         const int e = r.ids[t][i];
                         if (e < 0 || e >= l.n_exp) continue;
@@ -36304,6 +36390,7 @@ struct Model::Impl {
         return h;
     }
     bool graphs_eligible(int T) {
+        if (swa_valid_lo > 0 || kv_valid_end > 0) return false;
         if (graphs_max_win() > 0 && graphs_win_n >= (unsigned) graphs_max_win()) return false;   // (the same-state
         return graphs_armed && graphs_step && wplan.nrow == 0 && wplan.vl == 0 && wplan.async &&               //  gate's toggle:
                T <= kWin && graphs_gate();   //  graphs for the first N decode windows)
@@ -38939,6 +39026,7 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t) {
             cm.n[t] = 0;
             cm.cpu[t] = 0;
+            if (ep_trace_fp != nullptr && !l.mtp) ep_trace_record(l.il, h_idx + t * kPicks, l.k_exp);
             for (int i = 0; i < l.k_exp; ++i) {
                 const int e = h_idx[t * kPicks + i];
                 if (e < 0 || e >= l.n_exp) {
