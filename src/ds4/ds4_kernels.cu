@@ -3061,7 +3061,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);   // the window buffer row of max(0, pa - win + 1)
+        const long long lo_row = (long long) ar.win - ar.p0 + max(0LL, ar.lo);
+        const long long first = min(max(lo_row, ta + 1), (long long) ar.win + ta + 1);   // the window buffer row of max(0, pa - win + 1)
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -3253,7 +3254,8 @@ sparse_attn_mh2_kernel(const float* __restrict__ q, const uint16_t* __restrict__
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long lo_row = (long long) ar.win - ar.p0 + max(0LL, ar.lo);
+        const long long first = min(max(lo_row, ta + 1), (long long) ar.win + ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -3529,7 +3531,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long lo_row = (long long) ar.win - ar.p0 + max(0LL, ar.lo);
+        const long long first = min(max(lo_row, ta + 1), (long long) ar.win + ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -3763,7 +3766,8 @@ __global__ void __launch_bounds__(512) sparse_attn_dot2_wide_kernel(const float*
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long lo_row = (long long) ar.win - ar.p0 + max(0LL, ar.lo);
+        const long long first = min(max(lo_row, ta + 1), (long long) ar.win + ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -3955,7 +3959,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_dot2_kernel(const float*
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long lo_row = (long long) ar.win - ar.p0 + max(0LL, ar.lo);
+        const long long first = min(max(lo_row, ta + 1), (long long) ar.win + ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -4190,7 +4195,8 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long lo_row = (long long) ar.win - ar.p0 + max(0LL, ar.lo);
+        const long long first = min(max(lo_row, ta + 1), (long long) ar.win + ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -4489,7 +4495,8 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long lo_row = (long long) ar.win - ar.p0 + max(0LL, ar.lo);
+        const long long first = min(max(lo_row, ta + 1), (long long) ar.win + ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -8765,7 +8772,8 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long lo_row = (long long) ar.win - ar.p0 + max(0LL, ar.lo);
+        const long long first = min(max(lo_row, ta + 1), (long long) ar.win + ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;

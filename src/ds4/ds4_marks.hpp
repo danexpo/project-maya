@@ -158,4 +158,36 @@ inline bool last_window_enabled(const char* env_last_window, bool repeatable, co
     return env_lane_parity != nullptr && env_lane_parity[0] != '\0' && std::atoi(env_lane_parity) != 0;
 }
 
+// Encoder SWA bounded replay target position (DeepInfer zero-state recomputation):
+// Given longest common prefix `lcp` (already capped to <= prompt.size() - 1), window size `win` (128),
+// best exact restore point `exact_pos` (0 if none), minimum net savings `min_gain`, and picture spans
+// `(start, len)` that cannot overlap the replayed suffix `[p_hit - win, p_hit)`:
+// Returns the largest `win`-aligned `p_hit <= lcp` with `p_hit >= win` whose replay start `p_hit - win`
+// strictly improves over `exact_pos` by at least `min_gain` tokens (or 0 if replay is not beneficial/valid).
+inline int64_t swa_bounded_hit(int64_t lcp, int64_t win, int64_t exact_pos, int64_t min_gain,
+                               const std::vector<std::pair<int64_t, int64_t>>& pic_spans = {}) {
+    if (win <= 0 || lcp < win) return 0;
+    int64_t p_hit = (lcp / win) * win;
+    // Back off past any picture span that overlaps [p_hit - win, p_hit).
+    bool changed = true;
+    while (changed && p_hit >= win) {
+        changed = false;
+        const int64_t p_rep = p_hit - win;
+        for (const auto& sp : pic_spans) {
+            if (sp.second <= 0) continue;
+            const int64_t s0 = sp.first, s1 = sp.first + sp.second;
+            if (s0 < p_hit && s1 > p_rep) {
+                p_hit = (s0 / win) * win;
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (p_hit < win) return 0;
+    const int64_t p_rep = p_hit - win;
+    const int64_t gain = p_rep - std::max<int64_t>(0, exact_pos);
+    if (p_rep <= exact_pos || gain < std::max<int64_t>(1, min_gain)) return 0;
+    return p_hit;
+}
+
 }  // namespace maya::ds4

@@ -393,6 +393,13 @@ public:
     void checkpoint(int slot = 0);
     bool restore(int64_t limit);
     int64_t restorable(int64_t limit) const;
+    /// Rewind to `pos_hit - sliding_window()` keeping compressed KV / indexer keys up to `pos_hit` intact,
+    /// zeroing SWA rings and compressor accumulators so the next prompt feed replays `[pos_hit - win, pos_hit)`
+    /// with bounded SWA attention and suppressed KV writes (DeepInfer Encoder SWA bounded replay).
+    bool restore_swa_bounded(int64_t pos_hit);
+    bool swa_replay_active() const;
+    int64_t swa_replay_kv_end() const;
+    int sliding_window() const;
     /// Checkpoint 1 also becomes the anchor (kept until a restore goes before it): the position before the end of the
     /// first prompt of a run that continued in place, where a re-rendered history (earlier reasoning dropped) splits.
     void pin();
