@@ -190,4 +190,25 @@ inline int64_t swa_bounded_hit(int64_t lcp, int64_t win, int64_t exact_pos, int6
     return p_hit;
 }
 
+// Persist truncated-YOCO SWA validity floor (`yoco_lo`, `yoco_from`) across sliced prefill pieces
+// (e.g. MAYA_DS4_READ_SHARE=50 + MAYA_DS4_PROMPT_SKIP=2).
+// - `run_cut_pos`: absolute position where layers >= `run_from` resume running in this piece (0 if truncated YOCO did not skip).
+// - `next_pos`: committed position after this piece (handles both normal completion and early yield).
+// - `win`: SWA window size (128).
+// Once `next_pos >= yoco_lo + win`, a full SWA window has been written on layers >= `yoco_from` and the floor clears.
+inline void yoco_valid_advance(int64_t& yoco_lo, int& yoco_from, int run_from, int64_t run_cut_pos, int64_t next_pos,
+                               int64_t win) {
+    if (run_from >= 0 && run_cut_pos > 0) {
+        const int64_t next_lo = std::min(next_pos, run_cut_pos);
+        if (next_lo > 0) {
+            if (next_lo > yoco_lo) yoco_lo = next_lo;
+            yoco_from = yoco_from < 0 ? run_from : std::min(yoco_from, run_from);
+        }
+    }
+    if (yoco_lo > 0 && win > 0 && next_pos >= yoco_lo + win) {
+        yoco_lo = 0;
+        yoco_from = -1;
+    }
+}
+
 }  // namespace maya::ds4

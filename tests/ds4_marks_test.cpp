@@ -334,6 +334,33 @@ int main() {
         // Chained picture spans near tail: [3000, 3150) backs off to 2944, then [2800, 2850) overlaps [2816, 2944) -> 2688
         assert(swa_bounded_hit(3200, 128, 1024, 256, {{2800, 50}, {3000, 150}}) == 2688);
     }
+    // Truncated YOCO SWA validity floor across sliced READ_SHARE pieces
+    {
+        using maya::ds4::yoco_valid_advance;
+        int64_t ylo = 0;
+        int yfrom = -1;
+        // 10000-token prompt sliced: piece 1 [0..4096) wholly skipped on layers >= 20 (cut_pos=4096)
+        yoco_valid_advance(ylo, yfrom, 20, 4096, 4096, 128);
+        assert(ylo == 4096 && yfrom == 20);
+        // Piece 2 [4096..8192) wholly skipped (cut_pos=8192)
+        yoco_valid_advance(ylo, yfrom, 20, 8192, 8192, 128);
+        assert(ylo == 8192 && yfrom == 20);
+        // Piece 3 [8192..9950) with after=50 (< 128): cut_pos=9872, runs 78 rows on layers >= 20
+        yoco_valid_advance(ylo, yfrom, 20, 9872, 9950, 128);
+        assert(ylo == 9872 && yfrom == 20);
+        // Piece 4a [9950..9966) windowed (no YOCO skip): stays clamped at 9872
+        yoco_valid_advance(ylo, yfrom, -1, 0, 9966, 128);
+        assert(ylo == 9872 && yfrom == 20);
+        // Piece 4b reaches 10000 == 9872 + 128: full window populated, clears cleanly
+        yoco_valid_advance(ylo, yfrom, -1, 0, 10000, 128);
+        assert(ylo == 0 && yfrom == -1);
+        // Single-piece truncated YOCO running full 128 rows [4900..5028): clears immediately
+        yoco_valid_advance(ylo, yfrom, 20, 4900, 5028, 128);
+        assert(ylo == 0 && yfrom == -1);
+        // Early yield before cut_pos (cut_pos=4900, yielded at 2048): clamps next piece to 2048
+        yoco_valid_advance(ylo, yfrom, 20, 4900, 2048, 128);
+        assert(ylo == 2048 && yfrom == 20);
+    }
     std::printf("ds4_marks_test: ok\n");
     return 0;
 }

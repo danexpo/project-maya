@@ -3267,7 +3267,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     while (c < st.size() && c < r.ids.size() && st[c] == r.ids[c]) ++c;
                 int64_t u = 0;
                 if (!st.empty() && c == st.size() && st.size() < r.ids.size()) u = (int64_t) st.size();
-                else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
+                else if (c > 0) {
+                    const int64_t lim = (int64_t) std::min(c, r.ids.size() - 1);
+                    u = std::max<int64_t>(0, m.restorable(lim));
+                    const int64_t win = m.sliding_window();
+                    if (swa_replay_on() && win > 0 && lim >= win) {
+                        const int64_t sh = maya::ds4::swa_bounded_hit(lim, win, u, swa_replay_min(), {});
+                        if (sh > 0) u = std::max<int64_t>(u, sh - win);
+                    }
+                }
                 const bool better = best < 0 || u > best_u ||
                                     (u == best_u && (st.empty() != m.seq_tokens(best).empty()
                                                          ? st.empty()
