@@ -98,6 +98,7 @@ private:
     bool unsure(int rows) const;       // fewer than kProbes rounds, or stale
 
     static constexpr int kOddsPos = 8, kOddsBins = 10;   // accept_rate's table: draft position x confidence tenth
+    static constexpr int kHistN = 7;                     // rolling median ring for outlier-resistant observe_cost()
 
     int max_t_;
     double margin_;
@@ -105,6 +106,8 @@ private:
     double rounds_ = 0;                                    // observe_cost() calls so far
     std::array<std::array<double, kMaxT + 1>, kBands> cost_{}, cost_n_{};   // round ms by band and window size
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
+    std::array<std::array<std::array<double, kHistN>, kMaxT + 1>, kBands> hist_{};
+    std::array<std::array<int, kMaxT + 1>, kBands> hist_len_{}, hist_pos_{};
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> win_{};                   // lookup windows, decayed (trust())
