@@ -145,6 +145,9 @@ void DraftPolicy::set_context(long long pos) {
                     cost_[(size_t) b][t] = cost_[(size_t) src][t];
                     cost_n_[(size_t) b][t] = 1.0;
                     last_[(size_t) b][t] = rounds_;
+                    hist_[(size_t) b][t][0] = cost_[(size_t) src][t];
+                    hist_len_[(size_t) b][t] = 1;
+                    hist_pos_[(size_t) b][t] = 1 % kHistN;
                 }
             break;
         }
@@ -290,15 +293,33 @@ void DraftPolicy::observe_cost(int rows, double ms) {
     if (!(ms > 0)) return;
     double& c = cost_[(size_t) band_][rows];
     double& cn = cost_n_[(size_t) band_][rows];
+    auto& h = hist_[(size_t) band_][rows];
+    int& hlen = hist_len_[(size_t) band_][rows];
+    int& hpos = hist_pos_[(size_t) band_][rows];
     // a stall, a cold read: twice what the size is known to cost at most, as a quarter of a round
     const double cap = sample_cap(rows), w = ms > cap ? kOutlierW : 1.0;
-    ms = std::min(ms, cap);
+    const double cms = std::min(ms, cap);
     if (stale(rows)) {   // measured again after a long stretch: this round, not the old figure
-        c = ms;
+        c = cms;
         cn = kProbes;
+        h[0] = cms;
+        hlen = 1;
+        hpos = 1 % kHistN;
     } else {
-        const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)
-        c = cn > 0 ? (1.0 - a) * c + a * ms : ms;
+        h[(size_t) hpos] = cms;
+        hpos = (hpos + 1) % kHistN;
+        if (hlen < kHistN) ++hlen;
+        if (hlen >= 3) {
+            // Rolling median over the last up to kHistN rounds rejects up to 3 transient stalls with zero bias
+            // while converging to a true regime shift in ceil(kHistN / 2) rounds.
+            double tmp[kHistN];
+            for (int i = 0; i < hlen; ++i) tmp[i] = h[(size_t) i];
+            std::sort(tmp, tmp + hlen);
+            c = (hlen & 1) ? tmp[hlen / 2] : 0.5 * (tmp[hlen / 2 - 1] + tmp[hlen / 2]);
+        } else {
+            const double a = w * std::max(kCostAlpha, 1.0 / (cn + w));   // (a running mean over the first rounds)
+            c = cn > 0 ? (1.0 - a) * c + a * cms : cms;
+        }
         cn += w;
     }
     last_[(size_t) band_][rows] = rounds_;

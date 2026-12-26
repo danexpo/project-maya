@@ -172,6 +172,9 @@ int main() {
         const int w0 = p.window(q90, 5, 16);
         p.observe_cost(4, 4000.0);
         check(p.cost_ms(4) < 1.05 * cost(4), "a stalled round (100x) moves a size's cost by under 5%");
+        p.observe_cost(4, 4000.0);
+        p.observe_cost(4, 4000.0);
+        check(std::fabs(p.cost_ms(4) - cost(4)) < 1e-9, "three stalled rounds in a 7-sample window leave the median exact");
         check(p.window(q90, 5, 16) == w0, "... and not the window");
         DraftPolicy f(16);
         teach(f, 1, 3, 5, cost);
