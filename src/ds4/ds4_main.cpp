@@ -490,6 +490,19 @@ static bool reuse_check_on() {
     return on;
 }
 
+static bool swa_replay_on() {
+    static const bool on = maya::platform::env_switch_value(ds4_env("DS4_SWA_REPLAY"));
+    return on;
+}
+
+static int64_t swa_replay_min() {
+    static const int64_t v = [] {
+        const char* e = ds4_env("DS4_SWA_REPLAY_MIN");
+        return e != nullptr && e[0] != '\0' ? std::max<int64_t>(1, std::atoll(e)) : 256LL;
+    }();
+    return v;
+}
+
 inline bool lk_reuse_on() {
     static const bool on = maya::platform::env_switch_value(ds4_env("DS4_LK_REUSE"));
     return on;
@@ -1467,11 +1480,25 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // the same picture (the tokens alone are all the image token, whatever the image).
     // slot_best: the one slot_take takes back - its index (SIZE_MAX: none) and the tokens it covers (len) - nothing
     // loaded (prompt_begin asks it first where the state itself continues: #1272)
+    const auto pic_spans_of = [](const std::vector<Pic>& a, const std::vector<Pic>& b) {
+        std::vector<std::pair<int64_t, int64_t>> out;
+        out.reserve(a.size() + b.size());
+        for (const Pic& q : a) out.push_back({q.start, (int64_t) std::max<size_t>(1, q.len)});
+        for (const Pic& q : b) out.push_back({q.start, (int64_t) std::max<size_t>(1, q.len)});
+        return out;
+    };
     const auto slot_best = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, const std::string& abl,
-                               size_t floor, size_t& len) -> size_t {
+                               size_t floor, size_t& len, int64_t* swa_hit_out = nullptr) -> size_t {
         size_t best = SIZE_MAX;
         len = 0;
-        if (slot_max <= 0 || prompt.size() < 2) return best;
+        int64_t best_swa_hit = 0;
+        if (slot_max <= 0 || prompt.size() < 2) {
+            if (swa_hit_out != nullptr) *swa_hit_out = 0;
+            return best;
+        }
+        const int64_t win = m.sliding_window();
+        const bool replay_ok = swa_replay_on() && win > 0;
+        const int64_t rep_min = swa_replay_min();
         for (size_t i = 0; i < slots.size(); ++i) {
             if (slots[i].abl != abl) continue;   // (another projection: not this request's state)
             const auto& t = slots[i].tokens;
@@ -1482,18 +1509,34 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (u == 0)
                 for (int64_t k : slots[i].cks)
                     if ((size_t) k <= c && (size_t) k > u) u = (size_t) k;
+            int64_t sh = 0;
+            if (replay_ok && c >= (size_t) win) {
+                const auto spans = pic_spans_of(slots[i].pics, want);
+                const int64_t cand = maya::ds4::swa_bounded_hit((int64_t) c, win, (int64_t) u, rep_min, spans);
+                if (cand > 0 && pics_match(slots[i].pics, want, (size_t) cand)) {
+                    const size_t eff = (size_t) (cand - win);
+                    if (eff > u && eff > len && eff > floor) {
+                        u = eff;
+                        sh = cand;
+                    }
+                }
+            }
             if (u == 0 || u <= len || u <= floor) continue;
-            if (!pics_match(slots[i].pics, want, u)) continue;   // (another picture, another place: not this state)
+            if (sh == 0 && !pics_match(slots[i].pics, want, u)) continue;   // (another picture, another place: not this state)
             best = i;
             len = u;
+            best_swa_hit = sh;
         }
+        if (swa_hit_out != nullptr) *swa_hit_out = best_swa_hit;
         return best;
     };
     const auto slot_take = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, const std::string& abl,
-                               size_t floor, bool& whole) -> size_t {
+                               size_t floor, bool& whole, bool* swa_replayed = nullptr) -> size_t {
         whole = false;
+        if (swa_replayed != nullptr) *swa_replayed = false;
         size_t len = 0;
-        const size_t best = slot_best(prompt, want, abl, floor, len);
+        int64_t swa_hit = 0;
+        const size_t best = slot_best(prompt, want, abl, floor, len, &swa_hit);
         if (best == SIZE_MAX) return 0;
         const size_t whole_len = slots[best].tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
@@ -1523,19 +1566,28 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             slot_drop(best);
             return 0;
         }
-        if (len < whole_len && !(m.restore((int64_t) len) && (size_t) m.pos() == len)) {
+        if (swa_hit > 0) {
+            if (!m.restore_swa_bounded(swa_hit)) {
+                note("SWA bounded replay to token " + std::to_string(swa_hit) +
+                     " of a kept conversation failed - reading its prompt again");
+                m.reset();
+                return 0;
+            }
+            len = (size_t) m.pos();
+            if (swa_replayed != nullptr) *swa_replayed = true;
+        } else if (len < whole_len && !(m.restore((int64_t) len) && (size_t) m.pos() == len)) {
             note("going back to token " + std::to_string(len) + " of a kept conversation failed - reading its prompt again");
             m.reset();
             return 0;
         }
-        {   // the pictures the state holds now (the ones past `len` went with the tokens the restore dropped)
+        {   // the pictures the state holds now (the ones past `len` went with the restore dropped)
             std::vector<Pic> hp;
             for (const maya::ds4::PicMark& k : marks)
                 if (k.start >= 0 && k.len > 0 && (size_t) k.start + (size_t) k.len <= len)
                     hp.push_back({k.start, 0, 0, k.hash, (size_t) k.len, {}});
             held = std::move(hp);   // (the prompt's pictures that `from` no longer covers are encoded again below)
         }
-        whole = len == whole_len;
+        whole = swa_hit == 0 && len == whole_len;
         slots[best].used = ++slot_clock;
         if (!ram) {   // its age counts from its last use (a file slot's only)
             std::error_code ec;
@@ -1543,7 +1595,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         char msg[256];
         std::string part;
-        if (!whole) part = " at token " + std::to_string(len) + " of " + std::to_string(whole_len);
+        if (swa_hit > 0)
+            part = " via SWA replay at token " + std::to_string(swa_hit) + " (replaying " +
+                   std::to_string(swa_hit - (int64_t) len) + " of " + std::to_string(whole_len) + ")";
+        else if (!whole) part = " at token " + std::to_string(len) + " of " + std::to_string(whole_len);
         std::snprintf(msg, sizeof msg, "took back a %zu-token conversation%s from %s (%.1f s); %zu new tokens to read",
                       len, part.c_str(), ram ? "RAM" : "the folder",
                       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
@@ -2209,22 +2264,38 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             beat();
             const int64_t limit = (int64_t) std::min(c, r.ids.size() - 1);
             const int64_t rs = abl_flip ? -1 : m.restorable(limit);
+            const int64_t win = m.sliding_window();
+            int64_t live_swa_hit = 0;
+            if (!r.cold && !abl_flip && swa_replay_on() && win > 0 && limit >= win) {
+                const auto spans = pic_spans_of(held, pics);
+                const int64_t cand =
+                    maya::ds4::swa_bounded_hit(limit, win, std::max<int64_t>(0, rs), swa_replay_min(), spans);
+                if (cand > 0 && pics_match(held, pics, (size_t) cand)) live_swa_hit = cand;
+            }
+            const size_t live_eff = live_swa_hit > 0 ? (size_t) (live_swa_hit - win) : (rs > 0 ? (size_t) rs : 0);
             bool whole = false;
+            bool slot_swa = false;
             // (a kept shared start, when it covers more than the state itself can go back to; a kept conversation
             //  only when it covers more than either)
-            const int pi = r.cold ? -1 : prefix_find(r.ids, pics, want_abl, rs > 0 ? (size_t) rs : 0);
+            const int pi = r.cold ? -1 : prefix_find(r.ids, pics, want_abl, live_eff);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
             const size_t back =
-                r.cold ? 0 : slot_take(r.ids, pics, want_abl, std::max(rs > 0 ? (size_t) rs : 0, plen), whole);
+                r.cold ? 0 : slot_take(r.ids, pics, want_abl, std::max(live_eff, plen), whole, &slot_swa);
             beat();
             if (back > 0) {
                 from = back;
                 continued = whole;
-                rc_from = "slot";
+                rc_from = slot_swa ? "slot_swa_replay" : "slot";
             } else if (pi >= 0 && prefix_take(pi)) {
                 from = plen;
                 held.clear();
                 rc_from = "prefix";
+            } else if (live_swa_hit > 0 && m.restore_swa_bounded(live_swa_hit)) {
+                from = (size_t) m.pos();
+                rc_from = "swa_replay";
+                held.erase(std::remove_if(held.begin(), held.end(),
+                                          [from](const Pic& x) { return (size_t) x.start + x.len > from; }),
+                           held.end());
             } else if (!r.cold && !abl_flip && rs >= 0 && m.restore(limit)) {
                 from = (size_t) m.pos();
                 rc_from = from > 0 ? "restore" : "none";
@@ -2329,7 +2400,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // feeds, --parallel's between pieces) and goes back to the state before this prompt - kept here first, in
         // checkpoint 1, which the prompt's own end overwrites as before - so the next request still shares the
         // conversation up to it
-        if (from > 0 && from < r.ids.size()) m.checkpoint(1);
+        if (from > 0 && from < r.ids.size() && !m.swa_replay_active()) m.checkpoint(1);
+        const size_t marks_from = m.swa_replay_active() ? (size_t) m.swa_replay_kv_end() : from;
         P.from = from;
         P.done = from;
         P.next_pp = from + 64;
@@ -2356,7 +2428,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the tail point (tail=): only where the read reaches it, and - once two reads measured it - where its run
         // costs no more than reading its tokens again (TailCost: most experts outside VRAM make it a whole pass)
         std::vector<int64_t> asked = r.marks;
-        if (r.tail > (long long) from && r.tail < (long long) r.ids.size() - 1 && m.marks_cap() > 0) {
+        if (r.tail > (long long) marks_from && r.tail < (long long) r.ids.size() - 1 && m.marks_cap() > 0) {
             const bool was = tail_cost.costly();
             if (!tail_auto || tail_cost.keep()) asked.push_back(r.tail);
             static bool said_off = false;
@@ -2371,14 +2443,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         }
         int64_t branch_mark_pos = -1;
-        if (branch_mark_mode > 0 && !r.cold && m.marks_cap() > 0 && rc.branch_lcp >= from + (size_t) branch_mark_min) {
+        if (branch_mark_mode > 0 && !r.cold && m.marks_cap() > 0 && rc.branch_lcp >= marks_from + (size_t) branch_mark_min) {
             const int64_t bp = (int64_t) ((rc.branch_lcp / 512) * 512);
             bool pic_before = false;
             for (const Pic& q : pics)
                 if (q.start < bp) pic_before = true;
             // In mode 1 (non-shared branch mark), never place a cut before r.shared or prefix_keep() will skip it.
-            const bool before_shared = branch_mark_mode == 1 && r.shared > (long long) from && bp < (int64_t) r.shared;
-            if (!pic_before && !before_shared && bp >= (int64_t) from + branch_mark_min && bp < (int64_t) r.ids.size() - 1) {
+            const bool before_shared = branch_mark_mode == 1 && r.shared > (long long) marks_from && bp < (int64_t) r.shared;
+            if (!pic_before && !before_shared && bp >= (int64_t) marks_from + branch_mark_min && bp < (int64_t) r.ids.size() - 1) {
                 asked.push_back(bp);
                 branch_mark_pos = bp;
             }
@@ -2386,9 +2458,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if ((!asked.empty() || r.shared >= 0) && m.marks_cap() > 0) {
             std::vector<std::pair<int64_t, int64_t>> spans;
             for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});
-            cuts = maya::ds4::mark_plan(asked, r.shared, (int64_t) from, (int64_t) r.ids.size(), m.marks_cap(), 16, spans);
+            cuts = maya::ds4::mark_plan(asked, r.shared, (int64_t) marks_from, (int64_t) r.ids.size(), m.marks_cap(), 16, spans);
             for (maya::ds4::MarkAt& c : cuts) {
-                if (c.pos == (int64_t) r.tail && c.pos > (int64_t) from) P.tail_at = c.pos;   // (the plan kept it there)
+                if (c.pos == (int64_t) r.tail && c.pos > (int64_t) marks_from) P.tail_at = c.pos;   // (the plan kept it there)
                 if (branch_mark_mode >= 2 && branch_mark_pos > 0 && c.pos == branch_mark_pos) c.shared = true;
             }
             static bool said = false;

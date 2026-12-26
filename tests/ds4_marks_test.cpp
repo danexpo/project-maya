@@ -314,6 +314,26 @@ int main() {
         assert(last_window_enabled(nullptr, false, "1"));
         assert(!last_window_enabled(nullptr, false, "0"));
     }
+    // Encoder SWA bounded replay alignment, min_gain, and picture-span avoidance
+    {
+        using maya::ds4::swa_bounded_hit;
+        // Basic 128-aligned hit past exact_pos=0 with min_gain=256: lcp=400 -> p_hit=384, p_rep=256 (gain 256)
+        assert(swa_bounded_hit(400, 128, 0, 256) == 384);
+        // Too small to beat min_gain=256: lcp=383 -> p_hit=256, p_rep=128 (gain 128 < 256) -> 0
+        assert(swa_bounded_hit(383, 128, 0, 256) == 0);
+        // Exact restore point already close: lcp=2000, exact_pos=1700 -> p_hit=1920, p_rep=1792 (gain 92 < 256) -> 0
+        assert(swa_bounded_hit(2000, 128, 1700, 256) == 0);
+        // Exact restore point far behind: lcp=3200, exact_pos=1024 -> p_hit=3200, p_rep=3072 (gain 2048 >= 256)
+        assert(swa_bounded_hit(3200, 128, 1024, 256) == 3200);
+        // Picture span overlaps [p_hit - 128, p_hit): [3000, 3150) overlaps [3072, 3200) -> backs off to (3000/128)*128 = 2944
+        assert(swa_bounded_hit(3200, 128, 1024, 256, {{3000, 150}}) == 2944);
+        // Picture span ends strictly at or before p_rep (3072): no overlap -> keeps 3200
+        assert(swa_bounded_hit(3200, 128, 1024, 256, {{2800, 272}}) == 3200);
+        // Picture span starts at or after p_hit (3200): no overlap -> keeps 3200
+        assert(swa_bounded_hit(3200, 128, 1024, 256, {{3200, 200}}) == 3200);
+        // Chained picture spans near tail: [3000, 3150) backs off to 2944, then [2800, 2850) overlaps [2816, 2944) -> 2688
+        assert(swa_bounded_hit(3200, 128, 1024, 256, {{2800, 50}, {3000, 150}}) == 2688);
+    }
     std::printf("ds4_marks_test: ok\n");
     return 0;
 }
