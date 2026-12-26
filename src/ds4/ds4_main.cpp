@@ -5321,7 +5321,15 @@ int main(int argc, char** argv) {
     (void) dspark_conf_set;
     if (serve_mode) {
         g_vram_gpus = o.gpus;
-        return serve(m, eos, spec, eff_dspark_conf, o.pack, lk.get(), dc.get(), o.repeatable);
+        const int rc = serve(m, eos, spec, eff_dspark_conf, o.pack, lk.get(), dc.get(), o.repeatable);
+        if (rc == 0) {
+            const char* fe = ds4_env("DS4_FAST_EXIT");
+            if (fe != nullptr && std::atoi(fe) != 0) {
+                std::fflush(nullptr);
+                std::_Exit(0);
+            }
+        }
+        return rc;
     }
     if (!prof_run.empty()) return profile_run(m, prof_run, o.profile_out);
     if (!spec_eval_path.empty()) return spec_eval(m, spec_eval_path, n > 0 ? n : 256, temp, cli_seed);

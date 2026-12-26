@@ -5129,6 +5129,28 @@ struct Model::Impl {
         }
         return true;
     }
+    bool read_mx_direct(const Layer& l, int e, uint8_t* blob, std::vector<uint8_t>& staging,
+                        uint64_t& direct_bytes, uint64_t& fallback_bytes, bool& any_buffered) const {
+        any_buffered = false;
+        if (l.mtp_mxfp4_buf) {
+            std::memcpy(blob, l.mtp_mxfp4_buf->data() + (size_t) e * l.blob, l.blob);
+            return true;
+        }
+        for (int r = 0; r < 3; ++r) {
+            const uint64_t off = l.mx_off[r] + (uint64_t) e * l.mx_stride[r];
+            const size_t nb = mx_part_bytes(l, r);
+            uint8_t* dst = blob + l.lay.trellis[r];
+            const os::fd_t dfd = (size_t) l.mx_file[r] < pk.dfds.size() ? pk.dfds[(size_t) l.mx_file[r]] : os::kBadFd;
+            if (os::copy_direct(dfd, off, nb, dst, staging)) {
+                direct_bytes += nb;
+            } else {
+                any_buffered = true;
+                fallback_bytes += nb;
+                if (!pk.read_at(l.mx_file[r], off, nb, dst)) return false;
+            }
+        }
+        return true;
+    }
     // (l the group's first member: member m's own range [ff0, ff0 + ffn) and its own layout - whole blocks of the
     //  down's inputs, even or not)
     void mx_blob_to_half(const Layer& l, const uint8_t* blob, int m, uint8_t* dst) const {
@@ -14340,6 +14362,13 @@ struct Model::Impl {
             }
         }
         const bool drop_vram_cache = load_drop_cache();
+#if defined(_WIN32)
+        const bool direct_vram_load = false;
+#else
+        const char* dl_env = ds4_env("DS4_LOAD_DIRECT");
+        const bool direct_vram_load = dl_env != nullptr && std::atoi(dl_env) != 0;
+#endif
+        std::atomic<uint64_t> load_direct_bytes{0}, load_fallback_bytes{0};
         const char* ntv = std::getenv("MAYA_DS4_LOAD_THREADS");
         const int nth = std::max(1, ntv != nullptr ? std::atoi(ntv) : 12);
         int max_nm = 1;
@@ -14360,6 +14389,8 @@ struct Model::Impl {
                 constexpr int kSlots = 2;
                 std::vector<uint8_t*> rbuf(pipe_on ? kSlots : 1, nullptr);
                 std::vector<uint8_t*> mbuf((pipe_on ? (size_t) kSlots : 1u) * (size_t) max_nm, nullptr);
+                std::vector<uint8_t> direct_staging;
+                uint64_t th_direct = 0, th_fallback = 0;
                 bool alloc_ok = true;
                 for (uint8_t*& p : rbuf)
                     if (cudaHostAlloc((void**) &p, maxb, cudaHostAllocPortable) != cudaSuccess) alloc_ok = false;
@@ -14405,8 +14436,16 @@ struct Model::Impl {
                         rbuf_dev[(size_t) sl] = -1;
                     }
                     uint8_t* stage = rbuf[(size_t) sl];
-                    if (ok && !(ok = read_mx(l, e, stage))) why = "reading it from the model's file";
-                    if (ok && drop_vram_cache && !jobs[i].help) {
+                    bool used_buffered = true;
+                    if (ok) {
+                        if (direct_vram_load && (l.ram.empty() || l.ram[(size_t) e] < 0)) {
+                            ok = read_mx_direct(l, e, stage, direct_staging, th_direct, th_fallback, used_buffered);
+                        } else {
+                            ok = read_mx(l, e, stage);
+                        }
+                        if (!ok) why = "reading it from the model's file";
+                    }
+                    if (ok && drop_vram_cache && used_buffered && !jobs[i].help) {
                         for (int r = 0; r < 3; ++r)
                             os::release_copied_cache(pk.fds[(size_t) l.mx_file[r]], pk.maps[(size_t) l.mx_file[r]].first,
                                                      l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r));
@@ -14488,12 +14527,19 @@ struct Model::Impl {
                 }
                 for (uint8_t* p : rbuf) if (p) cudaFreeHost(p);
                 for (uint8_t* p : mbuf) if (p) cudaFreeHost(p);
+                if (direct_vram_load) {
+                    load_direct_bytes.fetch_add(th_direct, std::memory_order_relaxed);
+                    load_fallback_bytes.fetch_add(th_fallback, std::memory_order_relaxed);
+                }
             });
         for (auto& t : th) t.join();
         if (failed.load()) {
             err = ferr;
             return false;
         }
+        if (direct_vram_load)
+            std::fprintf(stderr, "ds4: VRAM expert load I/O: %.3f GB direct, %.3f GB buffered fallback\n",
+                         (double) load_direct_bytes.load() / 1e9, (double) load_fallback_bytes.load() / 1e9);
         std::fprintf(stderr, "ds4: %zu VRAM experts loaded (%.1f GB) in %.1f s (%.2f GB/s%s)\n",
                      jobs.size(), done_bytes.load() / 1e9, (now_ms() - t0) / 1000.0,
                      done_bytes.load() / 1e6 / std::max(1.0, now_ms() - t0),
@@ -14506,6 +14552,7 @@ struct Model::Impl {
         }
         // as load_experts in place: the VRAM experts' pages leave the cache, the most-routed of the others (the
         // profile's share of their layer, then by index) are read once, up to warm_bytes, so the cache starts with them
+        const bool skip_vram_advise = direct_vram_load && load_fallback_bytes.load() == 0;
         struct Warm {
             int layer, e;
             double share;
@@ -14518,8 +14565,10 @@ struct Model::Impl {
             for (int e = 0; e < l.n_exp; ++e) sum += p[e];
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) {   // (the helper's: in its pool)
-                    for (int r = 0; r < 3; ++r)
-                        os::advise(pk.fds[(size_t) l.mx_file[r]], (l.mx_off[r] + (uint64_t) e * l.mx_stride[r]), mx_part_bytes(l, r), false);
+                    if (!skip_vram_advise) {
+                        for (int r = 0; r < 3; ++r)
+                            os::advise(pk.fds[(size_t) l.mx_file[r]], (l.mx_off[r] + (uint64_t) e * l.mx_stride[r]), mx_part_bytes(l, r), false);
+                    }
                 } else {
                     warm.push_back({l.il, e, sum > 0 ? p[e] / sum : 0.0});
                 }
@@ -15046,6 +15095,7 @@ struct Model::Impl {
         bool huge_short = false;   // (the pool ran out: said once)
         double huge_got = 0;       // (the bytes on huge pages)
         std::vector<int> first(L.size(), -1);
+        std::vector<std::pair<size_t, size_t>> layer_chunk_range(L.size(), {0, 0});
         copy_spare.assign(L.size(), -1);
         cs_free.assign(L.size(), -1);
         for (Layer& l : L) {
@@ -15053,6 +15103,7 @@ struct Model::Impl {
             const int ns = n_copy[(size_t) l.il] + (n_copy[(size_t) l.il] > 0 ? spare_of(l) + (copy_swap ? 1 : 0) : 0);
             if (ns == 0) continue;
             const size_t part = cp_lay[(size_t) l.il][3], bytes = (size_t) ns * part;
+            const size_t chunk_lo = ram_chunks.size();
             std::array<uint8_t*, kMaxNH> base{};
             bool ok = true;
             for (int X = 0; X < NH && ok; ++X) {
@@ -15067,6 +15118,7 @@ struct Model::Impl {
                 else huge_got += (double) got;
                 ok = base[(size_t) X] != nullptr;
                 if (ok) {
+                    os::mark_dontdump(base[(size_t) X], got);
                     ram_chunks.push_back(base[(size_t) X]);
                     ram_chunk_bytes.push_back(got);
                 }
@@ -15078,6 +15130,7 @@ struct Model::Impl {
                 n_copy[(size_t) l.il] = 0;
                 continue;
             }
+            layer_chunk_range[(size_t) l.il] = {chunk_lo, ram_chunks.size()};
             first[(size_t) l.il] = (int) ram_part.size();
             for (int i = 0; i < ns; ++i) {
                 std::array<uint8_t*, kMaxNH> slot{};
@@ -15110,6 +15163,60 @@ struct Model::Impl {
         std::atomic<bool> bad{false};
         std::atomic<int64_t> done_b{0};
         const bool drop_cache = load_drop_cache();
+        // Opt-in pipelined layer pinning (DS4_COPY_PIN_PIPE=1): pin each layer's arena chunk(s) as soon as its last
+        // expert finishes copying so cudaHostRegister overlaps NVMe I/O instead of adding 5-6.5 s serially at the end.
+        const CopyPinDecision pipe_pin_dec = copy_pin_decide_host((int) devs.size(), ds4_env("DS4_COPY_PIN"));
+        const bool pipe_pin_on =
+#if defined(_WIN32)
+            false;
+#else
+            !jobs.empty() && chunk > 0 && !cp_pin_last() && !zc_allowed() &&
+            copy_pin_skip_line(pipe_pin_dec) == nullptr &&
+            ds4_env("DS4_COPY_PIN_PIPE") != nullptr && std::atoi(ds4_env("DS4_COPY_PIN_PIPE")) != 0;
+#endif
+        std::unique_ptr<std::atomic<int>[]> layer_rem;
+        std::mutex pin_mu;
+        std::condition_variable pin_cv;
+        std::deque<size_t> pin_q;
+        bool pin_eof = false;
+        std::atomic<bool> pin_failed{false};
+        std::vector<char> pipe_mine;
+        std::vector<std::thread> pin_th;
+        double pin_t0 = 0.0;
+        if (pipe_pin_on) {
+            pin_t0 = now_ms();
+            layer_rem.reset(new std::atomic<int>[L.size()]);
+            for (size_t il = 0; il < L.size(); ++il) layer_rem[il].store(0, std::memory_order_relaxed);
+            for (const Job& j : jobs) layer_rem[(size_t) j.layer].fetch_add(1, std::memory_order_relaxed);
+            pipe_mine.assign(ram_chunks.size(), 0);
+            const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable);
+            for (int t = 0; t < 4; ++t) {
+                pin_th.emplace_back([&, pin_fl] {
+                    for (;;) {
+                        size_t c = SIZE_MAX;
+                        {
+                            std::unique_lock<std::mutex> lk(pin_mu);
+                            pin_cv.wait(lk, [&] { return !pin_q.empty() || pin_eof || bad.load() || pin_failed.load(); });
+                            if (bad.load() || pin_failed.load()) break;
+                            if (pin_q.empty()) {
+                                if (pin_eof) break;
+                                continue;
+                            }
+                            c = pin_q.front();
+                            pin_q.pop_front();
+                        }
+                        if (cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], pin_fl) == cudaSuccess) {
+                            pipe_mine[c] = 1;
+                        } else {
+                            pipe_mine[c] = 2;
+                            pin_failed.store(true, std::memory_order_release);
+                            pin_cv.notify_all();
+                            break;
+                        }
+                    }
+                });
+            }
+        }
         std::vector<std::thread> th;
         for (int t = 0; t < 12 && !jobs.empty(); ++t)
             th.emplace_back([&] {
@@ -15145,6 +15252,15 @@ struct Model::Impl {
                         }
                         cache_hint_bytes.fetch_add(hinted, std::memory_order_relaxed);
                     }
+                    if (pipe_pin_on && !bad.load() &&
+                        layer_rem[(size_t) j.layer].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        const auto rng = layer_chunk_range[(size_t) j.layer];
+                        if (rng.second > rng.first) {
+                            std::lock_guard<std::mutex> lk(pin_mu);
+                            for (size_t c = rng.first; c < rng.second; ++c) pin_q.push_back(c);
+                        }
+                        pin_cv.notify_all();
+                    }
                     const int64_t db = done_b.fetch_add((int64_t) l.blob) + (int64_t) l.blob;
                     if (o.verbose && i % 2048 == 0)
                         std::fprintf(stderr, "ds4: copying experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(), db / 1e9,
@@ -15152,6 +15268,37 @@ struct Model::Impl {
                 }
             });
         for (auto& t : th) t.join();
+        bool pipe_pinned = false;
+        if (pipe_pin_on) {
+            {
+                std::lock_guard<std::mutex> lk(pin_mu);
+                pin_eof = true;
+            }
+            pin_cv.notify_all();
+            for (auto& t : pin_th) t.join();
+            const size_t nc = ram_chunks.size();
+            double pgb = 0.0;
+            bool all_ok = !bad.load() && !pin_failed.load();
+            for (size_t c = 0; c < nc; ++c) {
+                pgb += (double) ram_chunk_bytes[c] / 1e9;
+                all_ok = all_ok && pipe_mine[c] == 1;
+            }
+            if (all_ok) {
+                zc_chunk.resize(nc, 0);
+                for (size_t c = 0; c < nc; ++c) zc_chunk[c] = 1;
+                cp_dma = true;
+                pipe_pinned = true;
+                std::fprintf(stderr, "ds4: the copied experts pinned (%.1f GB, pipelined in %.1f s): the prompt path DMAs them in place\n",
+                             pgb, (now_ms() - pin_t0) / 1000.0);
+            } else {
+                cudaGetLastError();
+                for (size_t c = 0; c < nc; ++c)
+                    if (pipe_mine[c] == 1) cudaHostUnregister(ram_chunks[c]);
+                if (!bad.load())
+                    std::fprintf(stderr, "ds4: pinning the copied experts (%.1f GB, pipelined) failed - the prompt path stages them as before\n", pgb);
+                pipe_pinned = true;   // already attempted all-or-none; don't retry serially in cp_pin()
+            }
+        }
         if (bad.load()) {
             err = "copying the CPU lane's experts from the model's files failed";
             return false;
@@ -15172,7 +15319,7 @@ struct Model::Impl {
         copy_mode = true;
         ram_held = (int) jobs.size();
         zc_pin();
-        if (!cp_pin_last()) cp_pin();   // (else at the load's end: #589)
+        if (!pipe_pinned && !cp_pin_last()) cp_pin();   // (else at the load's end: #589)
         double cb = 0;
         for (const Job& j : jobs) cb += (double) L[(size_t) j.layer].blob;
         char hp[64] = "";
@@ -34819,6 +34966,7 @@ struct Model::Impl {
         for (void* p : r.pinned) {
             // A failed synchronization may leave a device using host staging. Retain it until model teardown.
             if (!ok) { host_allocs.push_back(p); continue; }
+            chunk_sig.unregister_ptr(p);
             const cudaError_t e = cudaFreeHost(p);
             if (e != cudaSuccess) { ok = false; err = cudaGetErrorString(e); host_allocs.push_back(p); }
         }
