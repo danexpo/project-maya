@@ -1761,6 +1761,25 @@ void test_pool_reply_framing_and_reply_disconnect_invalidation() {
     }
 }
 
+void test_chunk_signal_unregister_prevents_uaf_on_abort() {
+    ChunkSignalSync sig;
+    sig.reset_run();
+    unsigned persistent_flag[4] = {0, 0, 0, 0};
+    auto temp_flag = std::make_unique<unsigned[]>(4);
+    temp_flag[0] = 0;
+    CHECK(sig.register_wait(persistent_flag, 2, 1, 5));
+    CHECK(sig.register_wait(temp_flag.get(), 2, 1, 7));
+
+    // Unregister temporary read-split flag before freeing it.
+    sig.unregister_ptr(temp_flag.get());
+    temp_flag.reset();
+
+    // Teardown abort_and_wake must wake persistent flags without touching freed temp_flag.
+    sig.abort_and_wake();
+    CHECK(persistent_flag[0] == 5);
+    CHECK(persistent_flag[1] == 5);
+}
+
 }  // namespace
 
 int main() {
@@ -1779,6 +1798,7 @@ int main() {
     test_late_stop_bounded_drain_and_skip_peer_check_on_failure();
     test_speculative_verify_multi_and_pipeline_failure_invalidation();
     test_pool_reply_framing_and_reply_disconnect_invalidation();
+    test_chunk_signal_unregister_prevents_uaf_on_abort();
     std::printf("ds4_cpu_prefill_state_test: ok\n");
     return 0;
 }

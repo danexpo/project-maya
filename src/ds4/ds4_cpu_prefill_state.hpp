@@ -463,6 +463,15 @@ struct ChunkSignalSync {
         entries.clear();
     }
 
+    void unregister_ptr(const void* flags) {
+        if (flags == nullptr) return;
+        std::lock_guard<std::mutex> lk(mu);
+        entries.erase(
+            std::remove_if(entries.begin(), entries.end(),
+                           [flags](const Entry& e) { return static_cast<const void*>(e.flags) == flags; }),
+            entries.end());
+    }
+
 private:
     void wake_locked() const {
         for (const Entry& e : entries) {

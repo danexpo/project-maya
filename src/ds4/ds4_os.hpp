@@ -616,6 +616,15 @@ inline void* anon_alloc(size_t bytes, int node, int nodes, bool thp = true) {
     return m;
 #endif
 }
+inline void mark_dontdump(void* p, size_t bytes) {
+#if defined(__linux__) && defined(MADV_DONTDUMP)
+    if (p != nullptr && bytes > 0) (void) madvise(p, bytes, MADV_DONTDUMP);
+#else
+    (void) p;
+    (void) bytes;
+#endif
+}
+
 inline void anon_free(void* p, size_t bytes) {
     if (p == nullptr) return;
 #if defined(_WIN32)
