@@ -2545,6 +2545,9 @@ struct Model::Impl {
     // Encoder SWA bounded replay state: SWA attention lower bound and cached-KV write-skip upper bound (0: inactive).
     int64_t swa_valid_lo = 0;
     int64_t kv_valid_end = 0;
+    // Truncated YOCO SWA validity floor for layers >= yoco_valid_from across sliced prefill pieces (0 / -1: inactive).
+    int64_t yoco_valid_lo = 0;
+    int yoco_valid_from = -1;
     // --parallel (Options::seqs > 1): every conversation's state.  The bound one's host state lives in the fields above
     // (pos, toks, ctoks, ck, mk, slot_held) and its device buffers in the layers and the sources; seq_park() moves that
     // host state here (a multi step reads every conversation's from here), seq_unpark() back.  Every conversation's
@@ -2553,6 +2556,8 @@ struct Model::Impl {
         int64_t pos = 0;
         int64_t swa_valid_lo = 0;
         int64_t kv_valid_end = 0;
+        int64_t yoco_valid_lo = 0;
+        int yoco_valid_from = -1;
         std::vector<int32_t> toks, ctoks;
         Check ck[3];
         std::vector<Check> mk;
@@ -17000,6 +17005,8 @@ struct Model::Impl {
         q.pos = pos;
         q.swa_valid_lo = swa_valid_lo;
         q.kv_valid_end = kv_valid_end;
+        q.yoco_valid_lo = yoco_valid_lo;
+        q.yoco_valid_from = yoco_valid_from;
         q.toks = std::move(toks);
         q.ctoks = std::move(ctoks);
         for (int i = 0; i < 3; ++i) q.ck[i] = std::move(ck[i]);
@@ -17015,6 +17022,8 @@ struct Model::Impl {
         pos = q.pos;
         swa_valid_lo = q.swa_valid_lo;
         kv_valid_end = q.kv_valid_end;
+        yoco_valid_lo = q.yoco_valid_lo;
+        yoco_valid_from = q.yoco_valid_from;
         toks = std::move(q.toks);
         ctoks = std::move(q.ctoks);
         for (int i = 0; i < 3; ++i) ck[i] = std::move(q.ck[i]);
@@ -17062,6 +17071,8 @@ struct Model::Impl {
         pos = 0;
         swa_valid_lo = 0;
         kv_valid_end = 0;
+        yoco_valid_lo = 0;
+        yoco_valid_from = -1;
         toks.clear();
         ctoks.clear();
         state_dirty = skip_gpu;
@@ -17297,6 +17308,8 @@ struct Model::Impl {
         pos = c.pos;
         swa_valid_lo = 0;
         kv_valid_end = 0;
+        yoco_valid_lo = 0;
+        yoco_valid_from = -1;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
         n_logits = 0;
@@ -17353,6 +17366,8 @@ struct Model::Impl {
         pos = p_replay;
         swa_valid_lo = p_replay;
         kv_valid_end = p_hit;
+        yoco_valid_lo = 0;
+        yoco_valid_from = -1;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
         n_logits = 0;
@@ -17759,6 +17774,8 @@ struct Model::Impl {
         pos = n_pos;
         swa_valid_lo = 0;
         kv_valid_end = 0;
+        yoco_valid_lo = 0;
+        yoco_valid_from = -1;
         toks.swap(toks_in);
         ctoks.resize((size_t) pos);
         n_logits = 0;
@@ -34886,6 +34903,12 @@ struct Model::Impl {
         }
         run.swa_lo = swa_valid_lo;
         run.kv_skip_end = kv_valid_end;
+        if (yoco_valid_from >= 0 && yoco_valid_lo > 0) {
+            run.yoco_lo_from = yoco_valid_from;
+            run.yoco_lo = yoco_valid_lo;
+        }
+        int run_trunc_from = -1;
+        int64_t run_trunc_cut = 0;
         // (a part: the chunks before the cut skip as the whole run's do, the cut's chunk is cut where it is; past it
         //  no skip)
         if (fp.skip >= 0) {   // (each layer's cut, from the skip's first layer on)
@@ -34909,8 +34932,11 @@ struct Model::Impl {
                 const int64_t run_base = whole != nullptr ? fp.at : pos;
                 const int64_t cut_off = (fp.cut_k > 0 ? fp.ends[(size_t) fp.cut_k - 1] : 0) + fp.cut_r;
                 if (cut_off > 0) {
-                    run.yoco_lo_from = fp.skip;
-                    run.yoco_lo = run_base + cut_off;
+                    const int64_t cut_pos = run_base + cut_off;
+                    run_trunc_from = fp.skip;
+                    run_trunc_cut = cut_pos;
+                    run.yoco_lo_from = run.yoco_lo_from < 0 ? fp.skip : std::min(run.yoco_lo_from, fp.skip);
+                    run.yoco_lo = std::max(run.yoco_lo, cut_pos);
                 }
             }
         }
@@ -35710,6 +35736,7 @@ struct Model::Impl {
         pos = next_pos;
         if (kv_valid_end > 0 && pos >= kv_valid_end) kv_valid_end = 0;
         if (swa_valid_lo > 0 && pos >= swa_valid_lo + g.win) swa_valid_lo = 0;
+        maya::ds4::yoco_valid_advance(yoco_valid_lo, yoco_valid_from, run_trunc_from, run_trunc_cut, pos, g.win);
         st.tokens += took;
         slot_held = false;
         for (StagedMark& sm : staged_marks) {
@@ -36160,6 +36187,7 @@ struct Model::Impl {
             pos = p0 + T;
             if (kv_valid_end > 0 && pos >= kv_valid_end) kv_valid_end = 0;
             if (swa_valid_lo > 0 && pos >= swa_valid_lo + g.win) swa_valid_lo = 0;
+            maya::ds4::yoco_valid_advance(yoco_valid_lo, yoco_valid_from, -1, 0, pos, g.win);
             st.tokens += T;
         }
         win_ok = true;
@@ -36390,7 +36418,7 @@ struct Model::Impl {
         return h;
     }
     bool graphs_eligible(int T) {
-        if (swa_valid_lo > 0 || kv_valid_end > 0) return false;
+        if (swa_valid_lo > 0 || kv_valid_end > 0 || yoco_valid_lo > 0) return false;
         if (graphs_max_win() > 0 && graphs_win_n >= (unsigned) graphs_max_win()) return false;   // (the same-state
         return graphs_armed && graphs_step && wplan.nrow == 0 && wplan.vl == 0 && wplan.async &&               //  gate's toggle:
                T <= kWin && graphs_gate();   //  graphs for the first N decode windows)
@@ -37850,6 +37878,9 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t) nsel[t] = 0;
         return attn_sel(l, mi, d, p0, T, 0, wp, A, err, snap, nsel, ckv, s2, qev);
     }
+    int64_t eff_win_swa_lo(int il) const {
+        return std::max<int64_t>(swa_valid_lo, (yoco_valid_from >= 0 && il >= yoco_valid_from) ? yoco_valid_lo : 0);
+    }
     bool attn_out(Layer& l, Dev& d, int64_t p0, int T, const WinPlan& wp, const AttnSeq& A, const int* nsel,
                   const void* ckv, int ckv_fmt, std::string& err) {
         cudaStream_t s = d.st;
@@ -37859,10 +37890,11 @@ struct Model::Impl {
         int* topk_r = d.topk;
         float* o_r = d.o;
         AttnRows ar;
+        const int64_t elo = eff_win_swa_lo(l.il);
         for (int t = 0; t < T; ++t) {
             const int first = (int) std::min<int64_t>(
-                std::max<int64_t>((int64_t) g.win - p0 + std::max<int64_t>(0, swa_valid_lo), t + 1),
-                (int64_t) g.win + t + 1);   // ext row of position max(max(0, swa_valid_lo), p - win + 1)
+                std::max<int64_t>((int64_t) g.win - p0 + std::max<int64_t>(0, elo), t + 1),
+                (int64_t) g.win + t + 1);   // ext row of position max(max(0, elo), p - win + 1)
             ar.win0[t] = first;
             ar.nwin[t] = g.win + t - first + 1;
             ar.nsel[t] = nsel[t];
@@ -37965,9 +37997,10 @@ struct Model::Impl {
                     ar.nsel[t] = (mtp_chain_prefix > 0 && t < mtp_chain_prefix) ? (t + 1) : T;
                     continue;
                 }
+                const int64_t elo = eff_win_swa_lo(l.il);
                 const int first = (int) std::min<int64_t>(
-                    std::max<int64_t>((int64_t) g.win - p0 + std::max<int64_t>(0, swa_valid_lo), t + 1),
-                    (int64_t) g.win + t + 1);   // ext row of position max(max(0, swa_valid_lo), p - win + 1)
+                    std::max<int64_t>((int64_t) g.win - p0 + std::max<int64_t>(0, elo), t + 1),
+                    (int64_t) g.win + t + 1);   // ext row of position max(max(0, elo), p - win + 1)
                 ar.win0[t] = first;
                 ar.nwin[t] = g.win + t - first + 1;
                 ar.nsel[t] = 0;
