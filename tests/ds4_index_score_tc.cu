@@ -46,12 +46,18 @@ int main() {
         std::fprintf(stderr, "DP4A test requires sm_70\n");
         return 2;
     }
-    if (dp4a && index_rows_ok()) {
-        std::fprintf(stderr, "DP4A dispatch gate is inactive\n");
+    if (dp4a && !index_rows_ok()) {
+        std::fprintf(stderr, "DP4A multi-row dispatch gate is unexpectedly inactive\n");
         return 2;
     }
 #else
     const bool dp4a = false;
+#if defined(MAYA_USE_HIP)
+    if (std::strncmp(prop.gcnArchName, "gfx103", 6) == 0 && !index_rows_ok()) {
+        std::fprintf(stderr, "HIP gfx1030 multi-row SDOT4 dispatch gate is inactive\n");
+        return 2;
+    }
+#endif
 #endif
 #if defined(MAYA_USE_HIP)
     std::printf("device %d: %s (%s)\n", dev, prop.name, prop.gcnArchName);
@@ -146,7 +152,7 @@ int main() {
             graphs::t_mode = graphs::Mode::kEager;
             graphs::t_journal = nullptr;
             const bool mq = !cs.cand && T > 1;
-            const int nargs = mq ? 7 : 10;
+            const int nargs = mq ? 7 : 12;
             if (journal.bad || journal.e.size() != 1 || !journal.e[0].dyn || journal.e[0].n != nargs ||
                 journal.e[0].grid.y != (unsigned) (mq ? 1 : T) || journal.e[0].smem != 0) {
                 std::fprintf(stderr, "Incorrect DP4A dispatch, n=%d T=%d\n", n, T);
@@ -226,6 +232,169 @@ int main() {
         cudaFree(o1);
         cudaFree(o2);
         if (dc) cudaFree(dc);
+    }
+    if (index_rows_ok()) {
+        // Multi-conversation index_score_rows() parity test: distinct key tables, unequal context lengths,
+        // candidate and unrestricted scoring, up to 16 rows total, compared against independent per-run index_score().
+        struct MultiCase {
+            std::vector<int> run_lens;
+            std::vector<int> seq_ns;
+            bool cand;
+        };
+        const std::vector<MultiCase> mcases = {
+            {{4, 4}, {8192, 16384}, false},
+            {{5, 5, 5}, {4096, 12288, 24576}, false},
+            {{1, 4, 5, 6}, {2048, 8192, 16384, 32768}, false},
+            {{4, 4, 4, 4}, {32768, 40960, 49152, 65536}, true},
+        };
+        for (const MultiCase& mc : mcases) {
+            const int nconv = (int) mc.run_lens.size();
+            const int blk = 8;
+            int T = 0, nmax = 0;
+            for (int c = 0; c < nconv; ++c) {
+                T += mc.run_lens[(size_t) c];
+                nmax = std::max(nmax, mc.seq_ns[(size_t) c]);
+            }
+            const int cmax = mc.cand ? 2048 : 0;
+            const int ncols = mc.cand ? cmax * blk : nmax;
+            std::vector<uint8_t*> dks((size_t) nconv, nullptr);
+            for (int c = 0; c < nconv; ++c) {
+                const int cn = mc.seq_ns[(size_t) c];
+                std::vector<uint8_t> keys((size_t) cn * RB);
+                for (int p = 0; p < cn; ++p) {
+                    uint8_t* row = keys.data() + (size_t) p * RB;
+                    for (int b = 0; b < HD / 2; ++b) row[b] = (uint8_t) (code(rng) | (code(rng) << 4));
+                    for (int b = 0; b < HD / 32; ++b) row[HD / 2 + b] = (uint8_t) cbyte(rng);
+                }
+                cudaMalloc(&dks[(size_t) c], keys.size());
+                cudaMemcpy(dks[(size_t) c], keys.data(), keys.size(), cudaMemcpyHostToDevice);
+            }
+            std::vector<float> q((size_t) T * H * HD), w((size_t) T * 64);
+            for (size_t i = 0; i < q.size(); i += 32) {
+                const float sc = std::ldexp(1.0f, sexp(rng));
+                for (int j = 0; j < 32; ++j) q[i + j] = fp4h((unsigned) code(rng)) * sc;
+            }
+            for (float& x : w) x = nd(rng) * 0.1f;
+            Rows lim{};
+            KeyRows krows{};
+            std::vector<int> cand;
+            if (mc.cand) cand.resize((size_t) T * cmax, 0);
+            for (int c = 0, r0 = 0; c < nconv; ++c) {
+                const int rn = mc.run_lens[(size_t) c];
+                const int cn = mc.seq_ns[(size_t) c];
+                const int nb = (cn + blk - 1) / blk;
+                std::uniform_int_distribution<int> bd(0, nb - 1);
+                for (int j = 0; j < rn; ++j) {
+                    const int t = r0 + j;
+                    krows.p[t] = dks[(size_t) c];
+                    lim.n[t] = cn - (rn - 1 - j) * 19;
+                    lim.k[t] = mc.cand ? (cmax - t * 2) : std::min(k, lim.n[t]);
+                    if (mc.cand) {
+                        for (int b = 0; b < cmax; ++b) cand[(size_t) t * cmax + b] = bd(rng);
+                    }
+                }
+                r0 += rn;
+            }
+            float *dq = nullptr, *dw = nullptr, *om = nullptr, *or_opt = nullptr, *or_fp32 = nullptr;
+            int* dc = nullptr;
+            cudaMalloc(&dq, q.size() * 4);
+            cudaMalloc(&dw, w.size() * 4);
+            cudaMalloc(&om, (size_t) T * ncols * 4);
+            cudaMalloc(&or_opt, (size_t) T * ncols * 4);
+            cudaMalloc(&or_fp32, (size_t) T * ncols * 4);
+            cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dw, w.data(), w.size() * 4, cudaMemcpyHostToDevice);
+            if (mc.cand) {
+                cudaMalloc(&dc, cand.size() * 4);
+                cudaMemcpy(dc, cand.data(), cand.size() * 4, cudaMemcpyHostToDevice);
+            }
+            const bool dispatched =
+                index_score_rows(dq, dw, krows, H, HD, T, ncols, dc, cmax, mc.cand ? blk : 1, lim, om, ncols, nullptr,
+                                 kKvFp4p, true);
+            if (!dispatched) {
+                std::fprintf(stderr, "index_score_rows refused valid T=%d cand=%d case\n", T, mc.cand ? 1 : 0);
+                ++fails;
+            } else {
+                for (int c = 0, r0 = 0; c < nconv; ++c) {
+                    const int rn = mc.run_lens[(size_t) c];
+                    Rows rsub{};
+                    for (int j = 0; j < rn; ++j) {
+                        rsub.n[j] = lim.n[r0 + j];
+                        rsub.k[j] = lim.k[r0 + j];
+                    }
+                    const int rcols = mc.cand ? cmax * blk : mc.seq_ns[(size_t) c];
+                    index_score(dq + (size_t) r0 * H * HD, dw + (size_t) r0 * 64, dks[(size_t) c], H, HD, rn, rcols,
+                                mc.cand ? dc + (size_t) r0 * cmax : nullptr, cmax, mc.cand ? blk : 1, rsub,
+                                or_opt + (size_t) r0 * ncols, ncols, nullptr, kKvFp4p, true);
+                    index_score(dq + (size_t) r0 * H * HD, dw + (size_t) r0 * 64, dks[(size_t) c], H, HD, rn, rcols,
+                                mc.cand ? dc + (size_t) r0 * cmax : nullptr, cmax, mc.cand ? blk : 1, rsub,
+                                or_fp32 + (size_t) r0 * ncols, ncols, nullptr, kKvFp4p, false);
+                    r0 += rn;
+                }
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    std::fprintf(stderr, "CUDA error in multi-row index_score_rows test\n");
+                    return 1;
+                }
+                std::vector<float> hm((size_t) T * ncols), hopt(hm.size()), hfp(hm.size());
+                cudaMemcpy(hm.data(), om, hm.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hopt.data(), or_opt, hopt.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(hfp.data(), or_fp32, hfp.size() * 4, cudaMemcpyDeviceToHost);
+                bool masks = true;
+                double worst_opt = 0.0, worst_fp = 0.0;
+                int min_ov = k;
+                for (int c = 0, r0 = 0; c < nconv; ++c) {
+                    const int rn = mc.run_lens[(size_t) c];
+                    const int rcols = mc.cand ? cmax * blk : mc.seq_ns[(size_t) c];
+                    for (int j = 0; j < rn; ++j) {
+                        const int t = r0 + j;
+                        const float* xm = hm.data() + (size_t) t * ncols;
+                        const float* xo = hopt.data() + (size_t) t * ncols;
+                        const float* xf = hfp.data() + (size_t) t * ncols;
+                        float mx = 0.0f;
+                        for (int i = 0; i < rcols; ++i)
+                            if (std::isfinite(xf[i])) mx = std::max(mx, std::fabs(xf[i]));
+                        for (int i = 0; i < rcols; ++i) {
+                            if (std::isfinite(xm[i]) && std::isfinite(xo[i]) && std::isfinite(xf[i])) {
+                                worst_opt = std::max(worst_opt, std::fabs((double) xm[i] - (double) xo[i]) / std::max((double) mx, 1e-30));
+                                worst_fp = std::max(worst_fp, std::fabs((double) xm[i] - (double) xf[i]) / std::max((double) mx, 1e-30));
+                            } else if (!(xm[i] == -INFINITY && xo[i] == -INFINITY && xf[i] == -INFINITY)) {
+                                masks = false;
+                            }
+                        }
+                        if (!mc.cand) {
+                            for (int i = rcols; i < ncols; ++i)
+                                if (xm[i] != -INFINITY) masks = false;
+                        }
+                        std::vector<int> ia(rcols), ib(rcols);
+                        for (int i = 0; i < rcols; ++i) ia[i] = ib[i] = i;
+                        const int kk = std::min(k, rcols);
+                        std::partial_sort(ia.begin(), ia.begin() + kk, ia.end(),
+                                          [&](int u, int v) { return xm[u] > xm[v] || (xm[u] == xm[v] && u < v); });
+                        std::partial_sort(ib.begin(), ib.begin() + kk, ib.end(),
+                                          [&](int u, int v) { return xo[u] > xo[v] || (xo[u] == xo[v] && u < v); });
+                        std::sort(ia.begin(), ia.begin() + kk);
+                        std::sort(ib.begin(), ib.begin() + kk);
+                        std::vector<int> both;
+                        std::set_intersection(ia.begin(), ia.begin() + kk, ib.begin(), ib.begin() + kk,
+                                              std::back_inserter(both));
+                        min_ov = std::min(min_ov, (int) both.size());
+                    }
+                    r0 += rn;
+                }
+                const bool mok = masks && worst_opt < 1e-6 && worst_fp < 2e-5 && min_ov == k;
+                std::printf("multi_rows T=%2d convs=%d%s rel_opt=%.3e rel_fp32=%.3e top%d=%d/%d %s\n",
+                            T, nconv, mc.cand ? " cand" : "", worst_opt, worst_fp, k, min_ov, k,
+                            mok ? "PASS" : "FAIL");
+                fails += !mok;
+            }
+            for (uint8_t* p : dks) cudaFree(p);
+            cudaFree(dq);
+            cudaFree(dw);
+            cudaFree(om);
+            cudaFree(or_opt);
+            cudaFree(or_fp32);
+            if (dc) cudaFree(dc);
+        }
     }
     std::printf("%s\n", fails == 0 ? "PASS" : "FAIL");
     return fails == 0 ? 0 : 1;

@@ -2609,8 +2609,32 @@ static bool ne23() {
     static const bool on = !(std::getenv("MAYA_IQ_NE23") && std::getenv("MAYA_IQ_NE23")[0] == '0');
     return on;
 }
+static int ne_cap() {
+    static const int cap = [] {
+        const char* e = std::getenv("MAYA_DS4_IQ_NE_CAP");
+        if (!e) e = std::getenv("DS4_IQ_NE_CAP");
+        if (!e || !*e) return 0;
+        const int v = std::atoi(e);
+        return v > 0 ? v : 0;
+    }();
+    return cap;
+}
+// Clamp requested specialization width to the largest enabled NE <= cap.
+static int clamp_ne(int ne) {
+    const int c = ne_cap();
+    if (c <= 0 || ne <= c) return ne;
+    if (c >= 16) return 16;
+    if (c >= 8) return 8;
+    if (c >= 6 && ne56()) return 6;
+    if (c >= 5 && ne56()) return 5;
+    if (c >= 4) return 4;
+    if (c >= 3 && ne23()) return 3;
+    if (c >= 2 && ne23()) return 2;
+    return 1;
+}
 template <int T, int EPI = 0>
 void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+    ne = clamp_ne(ne);
     if (ne <= 1) launch_gu<T, 1, EPI>(a, grid, s);
     else if (ne == 2 && ne23()) launch_gu<T, 2, EPI>(a, grid, s);
     else if (ne == 3 && ne23()) launch_gu<T, 3, EPI>(a, grid, s);
@@ -2622,6 +2646,7 @@ void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
 }
 template <int T>
 void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+    ne = clamp_ne(ne);
     if (ne <= 1) launch_dn<T, 1>(a, grid, s);
     else if (ne == 2 && ne23()) launch_dn<T, 2>(a, grid, s);
     else if (ne == 3 && ne23()) launch_dn<T, 3>(a, grid, s);
@@ -3391,6 +3416,7 @@ bool gate_up_q8(const Args& a, int groups, int ne_max, int8_t* hq, float* hd, cu
     if (a.act != 0 || (a.tu != 0 && a.tg != a.tu) || a.n_ff % 32 != 0 || ne_max < 1 || ne_max > 5 || hq == nullptr ||
         hd == nullptr)
         return false;
+    if (const int c = ne_cap(); c > 0 && ne_max > c) ne_max = c;
     const dim3 grid((unsigned) (a.n_ff / 32), (unsigned) groups);
 #define GUQ8_NE(T)                                                                                                      \
     do {                                                                                                                \

@@ -8417,6 +8417,75 @@ bool index_sm120a_want(int kfmt, int n, int T, bool tc) {
     return false;
 #endif
 }
+bool index_tc_device_capable(int dev, int* out_sms = nullptr) {
+    constexpr int kMaxDevs = 64;
+    if (dev < 0 || dev >= kMaxDevs) {
+        if (out_sms != nullptr) *out_sms = 1;
+        return false;
+    }
+    struct CapEntry {
+        std::once_flag once;
+        bool capable = false;
+        int sms = 1;
+    };
+    static CapEntry entries[kMaxDevs];
+    CapEntry& e = entries[dev];
+    std::call_once(e.once, [&]() {
+        const int tc_env = index_tc_env_val();
+        int dev_sms = 0;
+        if (cudaDeviceGetAttribute(&dev_sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && dev_sms > 0)
+            e.sms = dev_sms;
+        int major = 0;
+        const bool got_major = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+#if !defined(MAYA_USE_HIP)
+        if (got_major && major >= 8) {
+            const bool attr_ok =
+                cudaFuncSetAttribute(index_score_tc_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<1>()) == cudaSuccess &&
+                cudaFuncSetAttribute(index_score_tc_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<2>()) == cudaSuccess &&
+                cudaFuncSetAttribute(index_score_tc_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<3>()) == cudaSuccess &&
+                cudaFuncSetAttribute(index_score_tc_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<4>()) == cudaSuccess &&
+                cudaFuncSetAttribute(index_score_tc_kernel<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<5>()) == cudaSuccess &&
+                cudaFuncSetAttribute(index_score_tc_kernel<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<6>()) == cudaSuccess;
+            if (attr_ok) {
+                e.capable = true;
+                std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "ds4: CUDA%d indexer TC shared memory attribute failed; falling back to CUDA cores\n", dev);
+            }
+        } else {
+            std::fprintf(stderr, "ds4: CUDA%d indexer scores on CUDA cores (DS4_INDEX_TC=1 needs compute capability 8.0+)\n", dev);
+        }
+#else
+        (void) major;
+        (void) got_major;
+        cudaDeviceProp p{};   // (RDNA 3/4: the same kernel on its WMMAs - its shared memory below 64 KB, no attribute)
+        // (RDNA 4 / gfx12: opt-in, DS4_INDEX_TC_GFX12=1 - its own _gfx12 WMMA path; off it keeps the portable kernel)
+        const char* g12 = std::getenv("DS4_INDEX_TC_GFX12");
+        const bool gfx12_on = g12 && std::atoi(g12) == 1;
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+            (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || (gfx12_on && std::strncmp(p.gcnArchName, "gfx12", 5) == 0))) {
+            e.capable = true;
+            std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on the WMMAs (%s; DS4_INDEX_TC=0: off)\n", dev,
+                         p.gcnArchName, std::strncmp(p.gcnArchName, "gfx12", 5) == 0 ? "DS4_INDEX_TC_GFX12=1"
+                         : tc_env == 1 ? "DS4_INDEX_TC=1" : "the default on RDNA 3");
+        }
+#endif
+    });
+    if (out_sms != nullptr) *out_sms = e.sms;
+    return e.capable;
+}
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+bool index_dp4a_active(bool fast, int kfmt, int heads, int hd, const Rows& lim, const float* q) {
+    return fast && kfmt == kKvFp4p && heads == 32 && hd == 128 && !lim.tree_on &&
+           ((uintptr_t) q & 15u) == 0 && index_dp4a_want();
+}
+#endif
+#if defined(MAYA_USE_HIP)
+bool index_sdot4_active(bool fast, int kfmt, int heads, int hd, const Rows& lim) {
+    return fast && kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32 && !lim.tree_on && index_sdot4_want();
+}
+#endif
 }  // namespace
 
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
@@ -8456,43 +8525,8 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     }
 #endif
     if (tc && tc_ok && kfmt == kKvFp4p && !lim.tree_on) {   // (the tensor cores: a block a tile, looping, ~2 blocks an SM)
-        static std::atomic<uint64_t> opted{0}, capable{0};   // (capable: compute capability 8.0+, CUDA - mma's int8; gfx11)
-        static int sms[64] = {};
-        int dev = 0;
+        int dev = 0, dev_sms = 1;
         cudaGetDevice(&dev);
-        if (!(opted.load(std::memory_order_relaxed) >> dev & 1u)) {
-            int major = 0;
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-#if !defined(MAYA_USE_HIP)
-            if (major >= 8) {
-                cudaFuncSetAttribute(index_score_tc_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<1>());
-                cudaFuncSetAttribute(index_score_tc_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<2>());
-                cudaFuncSetAttribute(index_score_tc_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<3>());
-                cudaFuncSetAttribute(index_score_tc_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<4>());
-                cudaFuncSetAttribute(index_score_tc_kernel<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<5>());
-                cudaFuncSetAttribute(index_score_tc_kernel<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<6>());
-                capable.fetch_or(1ull << dev);
-                std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
-            } else {
-                std::fprintf(stderr, "ds4: CUDA%d indexer scores on CUDA cores (DS4_INDEX_TC=1 needs compute capability 8.0+)\n", dev);
-            }
-#else
-            (void) major;
-            cudaDeviceProp p{};   // (RDNA 3/4: the same kernel on its WMMAs - its shared memory below 64 KB, no attribute)
-            // (RDNA 4 / gfx12: opt-in, DS4_INDEX_TC_GFX12=1 - its own _gfx12 WMMA path; off it keeps the portable kernel)
-            const char* g12 = std::getenv("DS4_INDEX_TC_GFX12");
-            const bool gfx12_on = g12 && std::atoi(g12) == 1;
-            if (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || (gfx12_on && std::strncmp(p.gcnArchName, "gfx12", 5) == 0))) {
-                capable.fetch_or(1ull << dev);
-                std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on the WMMAs (%s; DS4_INDEX_TC=0: off)\n", dev,
-                             p.gcnArchName, std::strncmp(p.gcnArchName, "gfx12", 5) == 0 ? "DS4_INDEX_TC_GFX12=1"
-                             : tc_env == 1 ? "DS4_INDEX_TC=1" : "the default on RDNA 3");
-            }
-#endif
-            cudaDeviceGetAttribute(&sms[dev & 63], cudaDevAttrMultiProcessorCount, dev);
-            opted.fetch_or(1ull << dev);
-        }
         // queries a block: 1 with candidates (each its own rows); else a decode window's all (up to 6), a slab's 4
 #if defined(MAYA_USE_HIP)
         // (RDNA 3: a window of 5 or 6 queries in one block - 10 or 12 head tiles' accumulators a lane - ties or loses to
@@ -8501,9 +8535,9 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #else
         const int qt = cand != nullptr ? 1 : T <= 6 ? T : 4;
 #endif
-        if (capable.load(std::memory_order_relaxed) >> dev & 1u) {   // (else the CUDA cores' kernel below)
+        if (index_tc_device_capable(dev, &dev_sms)) {   // (else the CUDA cores' kernel below)
             const int qg = (T + qt - 1) / qt, ntiles = (n + 127) / 128;
-            const int gx = std::max(1, std::min(ntiles, 2 * sms[dev & 63] / qg));
+            const int gx = std::max(1, std::min(ntiles, 2 * dev_sms / qg));
             const uint8_t* kp = (const uint8_t*) k;
             switch (qt) {
             case 1: index_tc_launch<1>(gx, qg, s, q, w, kp, heads, n, T, cand, cand_stride, blk, lim, out, out_stride, ntiles); break;
@@ -8517,8 +8551,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         }
     }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    if (tc && kfmt == kKvFp4p && heads == 32 && hd == 128 && T >= 1 && T <= 6 && !lim.tree_on &&
-        ((uintptr_t) q & 15u) == 0 && ((uintptr_t) k & 15u) == 0 && index_dp4a_want()) {
+    if (T >= 1 && T <= 6 && ((uintptr_t) k & 15u) == 0 && index_dp4a_active(tc, kfmt, heads, hd, lim, q)) {
         const uint8_t* kp = (const uint8_t*) k;
         const int gx = cdiv(n, kThreads);
         if (cand != nullptr || T == 1) {
@@ -8542,7 +8575,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #endif
     const dim3 grid(cdiv(n, kThreads), T);
 #if defined(MAYA_USE_HIP)
-    if (tc && kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32 && !lim.tree_on && index_sdot4_want()) {
+    if (index_sdot4_active(tc, kfmt, heads, hd, lim)) {
         const size_t sdot_smem = (size_t) (heads * (hd / 4 + hd / 32) + heads) * sizeof(float);
         pdl_launch(index_score_sdot4_kernel<128>, grid, kThreads, sdot_smem, s, q, w, (const uint8_t*) k, KeyRows{}, 0,
                    heads, n, cand, cand_stride, blk, lim, out, out_stride);
@@ -8560,7 +8593,10 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 
 // whether multi-conversation index_score_rows matches single-run index_score dispatch on this device
 bool index_rows_ok() {
-    if (index_tc_want()) return false;
+    if (index_tc_want()) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || index_tc_device_capable(dev)) return false;
+    }
 #if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
     if (index_tc_env_val() != 0 && sm120a::device_ready()) return false;
 #endif
@@ -8572,19 +8608,17 @@ bool index_rows_ok() {
 // (single base only), or the shapes not covered - the caller uses its per-run calls.
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
-                      cudaStream_t s, int kfmt) {
+                      cudaStream_t s, int kfmt, bool fast) {
     if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 index_score_rows: %d heads of %d (keys %d) not covered\n", heads, hd,
                      kfmt);
         return false;
     }
     if (n <= 0 || T < 1 || T > kWin) return false;
-    if (!index_rows_ok() || index_sm120a_want(kfmt, n, T, true)) return false;
+    if (fast && (!index_rows_ok() || index_sm120a_want(kfmt, n, T, true))) return false;
     const dim3 grid(cdiv(n, kThreads), T);
-    const bool tc = index_tc_env_val() != 0;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    if (tc && kfmt == kKvFp4p && heads == 32 && hd == 128 && !lim.tree_on && ((uintptr_t) q & 15u) == 0 &&
-        index_dp4a_want()) {
+    if (index_dp4a_active(fast, kfmt, heads, hd, lim, q)) {
         bool aligned = true;
         for (int t = 0; t < T; ++t) aligned = aligned && (((uintptr_t) k_rows.p[t] & 15u) == 0);
         if (aligned) {
@@ -8594,7 +8628,7 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
         }
     }
 #elif defined(MAYA_USE_HIP)
-    if (tc && kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32 && !lim.tree_on && index_sdot4_want()) {
+    if (index_sdot4_active(fast, kfmt, heads, hd, lim)) {
         const size_t sdot_smem = (size_t) (heads * (hd / 4 + hd / 32) + heads) * sizeof(float);
         pdl_launch(index_score_sdot4_kernel<128>, grid, kThreads, sdot_smem, s, q, w, nullptr, k_rows, 1, heads, n,
                    cand, cand_stride, blk, lim, out, out_stride);

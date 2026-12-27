@@ -282,7 +282,7 @@ struct KeyRows {
 /// calls
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
-                      cudaStream_t s, int kfmt = kKvFp4p);
+                      cudaStream_t s, int kfmt = kKvFp4p, bool fast = true);
 /// whether index_score_rows serves this device now (the tensor cores' kernel off): false, its caller falls back
 bool index_rows_ok();
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (with candidates

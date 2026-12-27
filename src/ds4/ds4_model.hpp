@@ -355,12 +355,17 @@ public:
     bool pipe_spec_ready() const;
     bool pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err);
     bool pipe_submit_spec(int slot, int seq, const int* tokens, int len, std::string& err);
+    bool pipe_submit_spec_multi(int slot, const int* seqs, const int* const* toks, const int* lens, int n,
+                                std::string& err);
     bool pipe_draft(int seq, int y, std::vector<int>& out, std::vector<float>& conf, std::string& err,
                     float temperature = 0.0f, float top_p = 1.0f, int top_k = 0, float min_p = 0.0f,
                     uint64_t seed = 0, uint64_t counter = 0);
     bool pipe_complete(int slot, std::string& err);
     bool pipe_verify(int slot, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                      uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
+    bool pipe_verify_run(int slot, int run_idx, const std::vector<int>& drafts, float temperature, float top_p,
+                         int top_k, float min_p, uint64_t seed, uint64_t counter, int& accepted, int& next,
+                         std::string& err);
     // (layers on the CPU lane) the expert cache's tick is due; pipe_tick runs it - with no pipelined step in flight
     bool pipe_tick_due() const;
     void pipe_tick();
@@ -384,6 +389,9 @@ public:
     };
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
                      std::vector<std::vector<float>>& conf, std::string& err, const DraftChain* chains = nullptr);
+    bool pipe_draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
+                          std::vector<std::vector<float>>& conf, std::string& err,
+                          const DraftChain* chains = nullptr);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
 
