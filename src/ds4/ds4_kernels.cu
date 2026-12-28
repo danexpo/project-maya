@@ -8300,6 +8300,7 @@ bool swiglu_q8(const float* g, const float* u, int n, float lim, float* h, int8_
     return true;
 }
 bool copy_regions(const CopyRegions& r, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: per-run / per-conversation snapshot & latent addresses)
     if (r.n < 1 || r.n > 4) return false;
     size_t most = 0;
     for (int k = 0; k < r.n; ++k) {
@@ -8609,6 +8610,7 @@ bool index_rows_ok() {
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
                       cudaStream_t s, int kfmt, bool fast) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: per-conversation KeyRows and Rows limits + grid.x)
     if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 index_score_rows: %d heads of %d (keys %d) not covered\n", heads, hd,
                      kfmt);
@@ -9394,6 +9396,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
                       cudaStream_t s, bool one, const AttnScratch* scr) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: per-conversation AttnCkv pointers and AttnRows window/selection spans)
     if (d != 512 || a.gen != 0 || T < 1 || T > kWin || !attn_scr_fits(T, sel_stride, scr)) return false;
     pdl_launch(unpack_sel_rows_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, c, sel, sel_stride, a, scr->cap,
                scr->rows);
@@ -9415,9 +9418,11 @@ void ring_to_ext(const uint8_t* ring, uint16_t* ext, int64_t p0, int n, int d, c
     pdl_launch(ring_to_ext_kernel, n, kThreads, 0, s, ring, ext, (long long) p0, n, d);
 }
 void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: per-conversation RingRuns pointers and positions)
     if (r.runs > 0) pdl_launch(ring_to_ext_runs_kernel, dim3(n, r.runs), kThreads, 0, s, r, ext, n, d);
 }
 void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: per-conversation RingRuns pointers, positions, and max run len)
     if (d % 32 != 0) {
         std::fprintf(stderr, "ds4 ext_to_ring_runs: row of %d not covered\n", d);
         return;

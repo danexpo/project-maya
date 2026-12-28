@@ -226,6 +226,7 @@ struct CopyRegions {
     const void* src[4] = {nullptr, nullptr, nullptr, nullptr};
     size_t bytes[4] = {0, 0, 0, 0};
     int n = 0;
+    int _pad = 0;
 };
 bool copy_regions(const CopyRegions& r, cudaStream_t s);
 
@@ -252,9 +253,10 @@ void compress_tree_r2(const float* kv, const float* score, const float* kv_state
                       const TreePairs& tp, int d, const float* w, float eps, float* latent, cudaStream_t s);
 
 struct Rows {
-    int n[kWin];
-    int k[kWin];
+    int n[kWin] = {};
+    int k[kWin] = {};
     int gen = 0, R = 1, kcap = 0, ccap = 0, blk = 1;
+    int _pad0 = 0;
     long long p0 = 0;
     // Tree speculative verification key remap: for logical key p >= tree_g0, physical key is tree_g0 + tree_map[t][p - tree_g0].
     int tree_on = 0, tree_g0 = 0;
@@ -331,15 +333,17 @@ constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V1
 // the FP32 kernel); elsewhere, or DS4_ATTN_WMMA=0, as 0
 constexpr int kAttnWmma = 16;
 struct AttnRows {
-    int win0[kWin], nwin[kWin], nsel[kWin];
+    int win0[kWin] = {}, nwin[kWin] = {}, nsel[kWin] = {};
     // gen: query t is a chunk's row t0 + t at position p0 + t0 + t (the window buffer: the ring's win rows before p0,
     // then the chunk's), selecting min(kcap, (its position + 1) / R) compressed rows when R > 0; its window starts at
     // position lo or later (0: the whole window - a truncated prompt's consumer layers see only its tail)
     int gen = 0, t0 = 0, win = 0, R = 0, kcap = 0;
+    int _pad0 = 0;
     long long p0 = 0, lo = 0;
     // Tree speculative verification window remap: for window index widx >= win, row is win + anc[t][widx - win].
     int tree = 0;
     int8_t anc[kWin][kWin] = {};
+    int _pad1 = 0;
 };
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
@@ -388,6 +392,7 @@ struct RingRuns {
     long long p0[kWin] = {};
     int e0[kWin] = {}, T[kWin] = {};
     int runs = 0;
+    int _pad = 0;
 };
 void ring_to_ext_runs(const RingRuns& r, uint16_t* ext, int n, int d, cudaStream_t s);
 void ext_to_ring_runs(const RingRuns& r, const uint16_t* ext, int n, int d, cudaStream_t s);

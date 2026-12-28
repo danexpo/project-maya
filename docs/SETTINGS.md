@@ -785,6 +785,11 @@ context shares the memory beside the model among the N conversations.
   | --- | --- | --- |
   | `MAYA_DS4_PIPE` | off (0) | `1`: pipelined decode on a layer split, as above; the log says `pipelined decode (MAYA_DS4_PIPE)` when it first runs |
   | `MAYA_DS4_PIPE_MIN` | 4 | the requests running at once from which the rounds are pipelined (2 or more) |
+  | `DS4_PIPE_SPEC` | on (1) | multi-conversation speculative verify inside pipelined decode groups (up to 3 drafting conversations per group, 16 rows) |
+  | `DS4_MULTI_GRAPHS` | off (0) | opt-in multi-lane and pipelined CUDA graph capture/replay (`DS4_MULTI_GRAPH_CAP` caps multi buckets, default 16, guarded by a 384 MiB per-GPU VRAM floor; solo graphs remain isolated if multi churn disarms) |
+  | `MAYA_DS4_READ_PIECE_ACTIVE` | off (0) | active prompt piece cap in tokens while answers are decoding concurrently (floored at `max(256, sliding_window)`) |
+  | `MAYA_DS4_READ_PACK` | off (0) | pack up to `n` (2..4) short distinct queued prompts into one chunked prefill pass sharing one expert stream (`MAYA_DS4_READ_PACK_MAX` caps tokens per prompt, default 1536) |
+  | `MAYA_DS4_READ_YIELD_LAYERS` | off (0) | pause single-chunk prefills at group-synchronized layer boundaries while answers are decoding so decode rounds interleave between layers (`MAYA_DS4_READ_YIELD_EVERY` sets layers between yields, default 1) |
 - **What it gains:** real questions through the server, against the same questions one after another (each alone,
   with the DSpark drafter): x1.57 tokens a second in all for two at once and x1.26 for four on a V100 32 GB with most
   of Maya-XS's experts in RAM. Each conversation brings its own experts, so where VRAM holds only part of them they

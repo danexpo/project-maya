@@ -291,9 +291,10 @@ public:
     bool feed_plan(int n, int logits_rows, int slot, FeedPlan& plan);
     bool feed_part(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err);
     bool feed_release(std::string& err);
-    /// The chunked prompt path's chunk (0: windows), and the split's pipeline stages (its groups of GPUs, one after
+    /// The chunked prompt path's chunk (0: windows), minimum chunk size, and the split's pipeline stages (its groups of GPUs, one after
     /// another): a read of that many chunks keeps them all busy - --parallel's prompt pieces are that many chunks.
     int prompt_chunk() const;
+    int prompt_chunk_min() const;
     int pipeline_stages() const;
     /// Called from feed() while a run of chunks goes through the layers, with the tokens done so far.
     void set_progress(std::function<void(int64_t)> f);
@@ -311,7 +312,26 @@ public:
     /// Stop does, but keeps the chunks read - feed() / feed_mark() return true having taken fed() of their tokens (the
     /// rest a later feed's; feed_mark's checkpoint then not kept).  Not on a run that goes layer by layer.
     void set_yield(std::function<bool()> f);
+    /// Called between prefill layers during a single-chunk read when concurrent answers are active: `due()` asks
+    /// whether to park at the next group-synchronized layer boundary; `run(err)` runs decode rounds while chunk
+    /// workers are parked (streams synced, expert cache frozen). Returning false aborts the prefill run with `err`.
+    void set_between(std::function<bool()> due, std::function<bool(std::string&)> run);
+    int run_layers_done() const;
     int fed() const;   // the tokens the last feed() / feed_mark() took (all of them unless a yield)
+
+    /// Packed multi-prompt prefill: feed 1..4 distinct conversations in a single chunk pass sharing one expert stream.
+    /// `logits_rows` must be 0 or 1 (final row of that segment); `slot >= 0` saves the checkpoint before the last token.
+    struct ReadSeg {
+        int seq = 0;
+        const int* tokens = nullptr;
+        int n = 0;
+        int logits_rows = 1;
+        int slot = -1;
+    };
+    bool can_feed_pack() const;
+    bool feed_pack(const std::vector<ReadSeg>& segs, std::string& err);
+    int sample_pack(int seg_idx, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
+                    uint64_t counter);
     /// A request starts (before its prompt): DISK_SKIP_AUTO may switch back on here, never mid-answer.
     void begin_request();
     /// (#1026) > 0: this start came out short of --reserve-mib; the next keeps this many MiB beside it (its file)
@@ -455,6 +475,7 @@ public:
         bool on = false;
         bool armed = false;
         unsigned launched = 0;
+        unsigned replay_hits = 0;
         int recaps = 0;
         int capfails = 0;
     };

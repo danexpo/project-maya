@@ -3034,7 +3034,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (const char* v = read_env("MAYA_DS4_READ_PIECE_ACTIVE")) {
             const long long x = std::atoll(v);
             if (x > 0) {
-                const size_t min_piece = (size_t) std::max<int>(1, std::max(m.sliding_window(), m.feed_unit()));
+                const size_t min_piece = (size_t) std::max<int>(256, m.sliding_window());
                 read_piece_active = std::max(min_piece, (size_t) x);
             }
         }
@@ -3054,6 +3054,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         int read_slots = 0;
         if (const char* v = read_env("MAYA_DS4_READ_SLOTS")) read_slots = std::max(0, std::atoi(v));
         const bool read_prof = read_env("MAYA_DS4_READ_PROF") != nullptr;
+        int read_pack = 0;
+        if (const char* v = read_env("MAYA_DS4_READ_PACK")) read_pack = std::max(0, std::min(4, std::atoi(v)));
+        size_t read_pack_max = 1536;
+        if (const char* v = read_env("MAYA_DS4_READ_PACK_MAX")) {
+            const long long x = std::atoll(v);
+            if (x > 0) read_pack_max = (size_t) x;
+        }
+        int read_yield_layers = 0;
+        if (const char* v = read_env("MAYA_DS4_READ_YIELD_LAYERS")) read_yield_layers = std::atoi(v) != 0 ? 1 : 0;
+        int read_yield_every = 1;
+        if (const char* v = read_env("MAYA_DS4_READ_YIELD_EVERY")) read_yield_every = std::max(1, std::atoi(v));
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
@@ -3092,7 +3103,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::fprintf(stderr, "maya ds4 serve: at most %d of the prompts being read take turns a piece at a time "
                                  "(MAYA_DS4_READ_SLOTS); the older rest wait whole, in the order they came\n",
                          read_slots);
+        if (read_pack >= 2)
+            std::fprintf(stderr, "maya ds4 serve: packed multi-prompt prefill enabled (MAYA_DS4_READ_PACK=%d, "
+                                 "MAYA_DS4_READ_PACK_MAX=%zu)\n",
+                         read_pack, read_pack_max);
+        if (read_yield_layers > 0)
+            std::fprintf(stderr, "maya ds4 serve: decode-between-prefill-layers enabled (MAYA_DS4_READ_YIELD_LAYERS=1, "
+                                 "MAYA_DS4_READ_YIELD_EVERY=%d)\n",
+                         read_yield_every);
         std::function<void()> pipe_drain_fn;   // (set below: the pipelined steps in flight, done before the model is used)
+        std::function<void()> round_turn_fn;   // (set below: one decode round, invoked during between-layer yields)
+        double last_read_cb_ms = 0.0;          // decode callback time spent inside the last read_turn (excluded from piece_ms)
         const auto bind = [&](int s) {
             if (pipe_drain_fn) pipe_drain_fn();
             const int b = m.seq_bound();
@@ -3194,43 +3215,49 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             a.tok = m.sample(a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter++);
             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
         };
+        // Late prefix re-check: another concurrent reader may have saved a shared prefix since admit().
+        const auto try_late_prefix = [&](Act& a) {
+            if (a.P.read_begun || !a.P.pics.empty() || a.r.cold || a.P.done >= a.r.ids.size() ||
+                prefixes.empty() || in.stopped(a.r.rid))
+                return;
+            bind(a.seq);
+            if (m.swa_replay_active()) return;
+            const bool want_abl = m.ablate_loaded() && (a.r.ablate >= 0 ? a.r.ablate != 0 : abl_default);
+            const std::string want_abl_id = want_abl ? abl_id : std::string();
+            const size_t min_gain = a.P.from > 0 ? a.P.from + 2048 : 0;
+            int best_pi = -1;
+            size_t best_prefix = min_gain;
+            for (size_t pi = 0; pi < prefixes.size(); ++pi) {
+                const Prefix& p = prefixes[pi];
+                if (p.abl != want_abl_id || p.tokens.size() >= a.r.ids.size() || p.tokens.size() <= best_prefix) continue;
+                if (std::equal(p.tokens.begin(), p.tokens.end(), a.r.ids.begin())) {
+                    best_prefix = p.tokens.size();
+                    best_pi = (int) pi;
+                }
+            }
+            if (best_pi >= 0 && m.pos() == (int64_t) a.P.from && prefix_take(best_pi)) {
+                if (best_prefix > 0 && best_prefix < a.r.ids.size()) m.checkpoint(1);
+                a.P.from = a.P.done = best_prefix;
+                a.P.next_pp = best_prefix + 64;
+                a.P.continued = false;
+                a.P.rc_from = "prefix";
+                a.P.rc_best_match = std::max(a.P.rc_best_match, best_prefix);
+                a.P.rc_miss = "none";
+                held.clear();
+                if (a.P.tail_at <= (int64_t) best_prefix) a.P.tail_at = -1;
+                while (a.P.next_cut < a.P.cuts.size() && a.P.cuts[a.P.next_cut].pos < (int64_t) best_prefix)
+                    ++a.P.next_cut;
+                if (a.P.next_cut < a.P.cuts.size() && a.P.cuts[a.P.next_cut].pos == (int64_t) best_prefix)
+                    m.mark(a.P.cuts[a.P.next_cut++].shared);
+            }
+        };
         // the next `piece` tokens of its prompt into its conversation (a STOP ends it here, its DONE written); `yield`:
         // the piece ends early at a chunk the model reaches once a line is waiting
         const auto read_turn = [&](Act& a, size_t piece, bool yield) {
+            last_read_cb_ms = 0.0;
             bind(a.seq);
             const long long rid = a.r.rid;
-            if (piece > 0 && !a.P.read_begun && a.P.pics.empty() && !a.r.cold && a.P.done < a.r.ids.size() &&
-                !prefixes.empty() && !m.swa_replay_active() && !in.stopped(rid)) {
-                // Late prefix re-check: another concurrent reader may have saved a shared prefix since admit().
-                const bool want_abl = m.ablate_loaded() && (a.r.ablate >= 0 ? a.r.ablate != 0 : abl_default);
-                const std::string want_abl_id = want_abl ? abl_id : std::string();
-                const size_t min_gain = a.P.from > 0 ? a.P.from + 2048 : 0;
-                int best_pi = -1;
-                size_t best_prefix = min_gain;
-                for (size_t pi = 0; pi < prefixes.size(); ++pi) {
-                    const Prefix& p = prefixes[pi];
-                    if (p.abl != want_abl_id || p.tokens.size() >= a.r.ids.size() || p.tokens.size() <= best_prefix) continue;
-                    if (std::equal(p.tokens.begin(), p.tokens.end(), a.r.ids.begin())) {
-                        best_prefix = p.tokens.size();
-                        best_pi = (int) pi;
-                    }
-                }
-                if (best_pi >= 0 && m.pos() == (int64_t) a.P.from && prefix_take(best_pi)) {
-                    if (best_prefix > 0 && best_prefix < a.r.ids.size()) m.checkpoint(1);
-                    a.P.from = a.P.done = best_prefix;
-                    a.P.next_pp = best_prefix + 64;
-                    a.P.continued = false;
-                    a.P.rc_from = "prefix";
-                    a.P.rc_best_match = std::max(a.P.rc_best_match, best_prefix);
-                    a.P.rc_miss = "none";
-                    held.clear();
-                    if (a.P.tail_at <= (int64_t) best_prefix) a.P.tail_at = -1;
-                    while (a.P.next_cut < a.P.cuts.size() && a.P.cuts[a.P.next_cut].pos < (int64_t) best_prefix)
-                        ++a.P.next_cut;
-                    if (a.P.next_cut < a.P.cuts.size() && a.P.cuts[a.P.next_cut].pos == (int64_t) best_prefix)
-                        m.mark(a.P.cuts[a.P.next_cut++].shared);
-                }
-            }
+            if (piece > 0) try_late_prefix(a);
             // Finish any active bounded SWA replay without yielding to other decode work.
             if (m.swa_replay_active()) {
                 const int64_t kv_end = m.swa_replay_kv_end();
@@ -3239,12 +3266,64 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 yield = false;
             }
             if (yield) m.set_yield([&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; });
+            const auto live_answering = [&]() -> size_t {
+                return (size_t) std::count_if(acts.begin(), acts.end(),
+                                              [](const std::unique_ptr<Act>& x) { return !x->reading && !x->done; });
+            };
+            int last_yield_layer = 0;
+            double last_resume_ms = now_ms();
+            double cb_total_ms = 0.0;
+            const bool use_between = read_yield_layers > 0 && piece > 0 && live_answering() > 0 &&
+                                     !m.swa_replay_active() && (bool) round_turn_fn;
+            const int prefill_seq = a.seq;
+            if (use_between) {
+                m.set_between(
+                    [&]() -> bool {
+                        return live_answering() > 0 && (m.run_layers_done() - last_yield_layer) >= read_yield_every;
+                    },
+                    [&](std::string& cb_err) -> bool {
+                        const double t_cb = now_ms();
+                        const double layer_ms = std::max(1.0, t_cb - last_resume_ms);
+                        const double budget_ms =
+                            read_share > 0 ? layer_ms * read_share / (1.0 - read_share) : 0.0;
+                        const int min_rounds = read_share > 0 ? 1 : read_rounds;
+                        int ran = 0;
+                        while (live_answering() > 0 &&
+                               (ran < min_rounds || (read_share > 0 && (now_ms() - t_cb) < budget_ms))) {
+                            const size_t n = live_answering();
+                            const long long n0 = busy_n;
+                            const double tr = now_ms();
+                            round_turn_fn();
+                            const double dt = now_ms() - tr;
+                            dec_ms[n] += dt;
+                            dec_tok[n] += busy_n - n0;
+                            ++ran;
+                            if (m.broken()) break;
+                        }
+                        if (pipe_drain_fn) pipe_drain_fn();
+                        bind(prefill_seq);
+                        const double t_end = now_ms();
+                        cb_total_ms += t_end - t_cb;
+                        last_yield_layer = m.run_layers_done();
+                        last_resume_ms = t_end;
+                        if (m.broken()) {
+                            cb_err = "model broken during between-layer decode callback";
+                            return false;
+                        }
+                        return true;
+                    });
+            }
+            struct BetweenGuard {
+                maya::ds4::Model& m;
+                ~BetweenGuard() { m.set_between(nullptr, nullptr); }
+            } between_guard_{m};
             const size_t beside = answering_n(), done0 = a.P.done;   // (#1352: the piece's tokens and time)
             const double t0 = now_ms();
             const bool read = prompt_piece(a.r, " " + std::to_string(rid), [&in, rid] { return in.stopped(rid); }, a.P,
                                            piece);
+            last_read_cb_ms = cb_total_ms;
             if (read) {   // (a piece a STOP or an error ended is left out: P.done has its whole last run, read or not)
-                pp_ms[beside] += now_ms() - t0;
+                pp_ms[beside] += std::max(0.0, (now_ms() - t0) - cb_total_ms);
                 pp_tok[beside] += (long long) (a.P.done - done0);
             }
             m.set_yield(nullptr);
@@ -3255,7 +3334,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (a.P.done == a.r.ids.size()) start_answer(a);
         };
         const auto cur_read_piece = [&](bool answering) {
-            return (answering && read_piece_active > 0) ? read_piece_active : read_piece;
+            size_t p = (answering && read_piece_active > 0) ? read_piece_active : read_piece;
+            if (answering && read_yield_layers > 0 && m.prompt_chunk() > 0)
+                p = std::min(p, (size_t) m.prompt_chunk());
+            return p;
         };
         // a prompt whole in one piece joins the line ahead of the longer reads, behind the other one-piece prompts: it
         // is through in its turn, so a short question does not wait a round of long reads' pieces
@@ -3753,7 +3835,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool several = acts.size() > 1;
             for (auto& ap : acts) {
                 Act& a = *ap;
-                if (a.reading || a.inflight) continue;
+                if (a.reading || a.inflight || a.done) continue;
                 if (a.held) {   // (its token written last round: its step now)
                     a.held = false;
                     if (in.stopped(a.r.rid)) {
@@ -4124,7 +4206,153 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the next prompt in line reads a piece (its first token picked once it is all read), then goes to the back.
         // Alone - no other prompt read, no answer running - the rest of it in one run, the pipeline full throughout,
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
+        round_turn_fn = round_turn;
         const auto read_turn_next = [&](bool answering) {
+            last_read_cb_ms = 0.0;
+            const bool last_win_on =
+                maya::ds4::last_window_enabled(ds4_env("DS4_LAST_WINDOW"), repeatable, ds4_env("DS4_LANE_PARITY"));
+            if (read_pack >= 2 && read_line.size() >= 2 && m.can_feed_pack() && !last_win_on) {
+                std::vector<Act*> pack;
+                std::vector<size_t> pack_idx;
+                size_t sum_toks = 0;
+                const size_t piece_lim = cur_read_piece(answering);
+                const size_t chunk_lim = (size_t) m.prompt_chunk();
+                bool first_abl = false;
+                for (size_t idx = 0; idx < read_line.size() && (int) pack.size() < read_pack; ++idx) {
+                    Act* cand = read_line[idx];
+                    if (cand->done || !cand->reading || in.stopped(cand->r.rid)) break;
+                    try_late_prefix(*cand);
+                    if (!cand->P.pics.empty() || cand->P.next_cut < cand->P.cuts.size()) break;
+                    bind(cand->seq);
+                    if (m.swa_replay_active()) break;
+                    if (m.pos() != (int64_t) cand->P.done) break;
+                    const size_t rem = cand->r.ids.size() - cand->P.done;
+                    if (rem < 1 || rem > read_pack_max || rem > piece_lim || sum_toks + rem > chunk_lim) break;
+                    const bool want_abl =
+                        m.ablate_loaded() && (cand->r.ablate >= 0 ? cand->r.ablate != 0 : abl_default);
+                    if (pack.empty()) first_abl = want_abl;
+                    else if (want_abl != first_abl) break;
+                    // Avoid packing two cold prompts that share an unsaved prefix >= prefix_min, so prefix_keep still wins.
+                    bool shared_unsaved = false;
+                    if (prefix_max > 0 && cand->P.done == 0 && cand->r.ids.size() >= prefix_min) {
+                        for (const Act* prev : pack) {
+                            if (prev->P.done == 0 && prev->r.ids.size() >= prefix_min &&
+                                std::equal(cand->r.ids.begin(), cand->r.ids.begin() + (ptrdiff_t) prefix_min,
+                                           prev->r.ids.begin())) {
+                                shared_unsaved = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (shared_unsaved) break;
+                    pack.push_back(cand);
+                    pack_idx.push_back(idx);
+                    sum_toks += rem;
+                }
+                if (pack.size() >= 2 && sum_toks >= (size_t) std::max(1, m.prompt_chunk_min())) {
+                    if (pipe_drain_fn) pipe_drain_fn();
+                    for (size_t k = pack_idx.size(); k-- > 0;)
+                        read_line.erase(read_line.begin() + (ptrdiff_t) pack_idx[k]);
+                    std::vector<maya::ds4::Model::ReadSeg> segs;
+                    segs.reserve(pack.size());
+                    for (Act* a : pack) {
+                        const size_t rem = a->r.ids.size() - a->P.done;
+                        bind(a->seq);
+                        if (rem == 1) m.checkpoint(1);
+                        maya::ds4::Model::ReadSeg rs;
+                        rs.seq = a->seq;
+                        rs.tokens = a->r.ids.data() + a->P.done;
+                        rs.n = (int) rem;
+                        rs.logits_rows = 1;
+                        rs.slot = rem >= 2 ? 1 : -1;
+                        segs.push_back(rs);
+                    }
+                    m.set_progress(nullptr);
+                    m.set_yield(nullptr);
+                    m.set_between(nullptr, nullptr);
+                    m.set_cancel([&]() -> bool {
+                        for (const Act* a : pack)
+                            if (!in.stopped(a->r.rid)) return false;
+                        return true;
+                    });
+                    const size_t beside = answering_n();
+                    const double tp = now_ms();
+                    std::string perr;
+                    const bool ok = m.feed_pack(segs, perr);
+                    const double elapsed_ms = now_ms() - tp;
+                    m.set_cancel(nullptr);
+                    if (ok) {
+                        pp_ms[beside] += elapsed_ms;
+                        pp_tok[beside] += (long long) sum_toks;
+                        if (read_prof)
+                            std::fprintf(stderr,
+                                         "maya ds4 serve: packed read: %zu prompts, %zu tokens in %.1f ms (%.1f tok/s)\n",
+                                         pack.size(), sum_toks, elapsed_ms,
+                                         elapsed_ms > 0 ? 1000.0 * (double) sum_toks / elapsed_ms : 0.0);
+                        // Sample ALL surviving lanes first before handling any stopped lanes (so nothing disturbs logits).
+                        for (size_t i = 0; i < pack.size(); ++i) {
+                            Act& a = *pack[i];
+                            if (in.stopped(a.r.rid)) continue;
+                            bind(a.seq);
+                            const std::string tag = " " + std::to_string(a.r.rid);
+                            a.P.read_begun = true;
+                            a.P.done = a.r.ids.size();
+                            const double ms = now_ms() - a.P.t0;
+                            std::printf("PP%s %zu %zu %.1f %.1f %zu\n", tag.c_str(), a.P.done, a.r.ids.size(), ms,
+                                        ms > 0 ? 1000.0 * (double) (a.P.done - a.P.from) / ms : 0.0, a.P.from);
+                            std::fflush(stdout);
+                            prompt_end(a.P);
+                            a.reading = false;
+                            a.t1 = now_ms();
+                            a.sd = m.stats();
+                            a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
+                            a.in_think = a.r.think_budget > 0 && a.r.think_end >= 0;
+                            penalties(a.r);
+                            m.set_logprobs(a.r.logprobs);
+                            a.tok = m.sample_pack((int) i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
+                                                  a.counter++);
+                            if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
+                        }
+                        // Stopped lanes: the packed read completed cleanly, so keep their valid state for reuse.
+                        for (size_t i = 0; i < pack.size(); ++i) {
+                            Act& a = *pack[i];
+                            if (!in.stopped(a.r.rid)) continue;
+                            bind(a.seq);
+                            const std::string tag = " " + std::to_string(a.r.rid);
+                            a.P.read_begun = true;
+                            a.P.done = a.r.ids.size();
+                            prompt_end(a.P);
+                            std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), a.r.ids.size(),
+                                        now_ms() - a.P.t0, a.P.from);
+                            std::fflush(stdout);
+                            a.ended = a.done = true;
+                        }
+                    } else {
+                        const bool cancelled = m.cancelled();
+                        for (Act* a : pack) {
+                            bind(a->seq);
+                            const std::string tag = " " + std::to_string(a->r.rid);
+                            if (cancelled || in.stopped(a->r.rid)) {
+                                const int64_t keep = m.broken() ? -1 : (int64_t) a->P.from;
+                                const bool back = keep > 0 && m.restore(keep) && m.pos() == keep;
+                                if (!back && !m.broken()) m.reset();
+                                std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", tag.c_str(), a->r.ids.size(),
+                                            now_ms() - a->P.t0, back ? a->P.from : (size_t) 0);
+                            } else {
+                                std::fprintf(stderr, "ds4: %s\n", perr.c_str());
+                                std::printf("ERR%s %s\n", tag.c_str(), perr.c_str());
+                                std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", tag.c_str(), a->r.ids.size());
+                                if (!m.broken()) m.reset();
+                            }
+                            std::fflush(stdout);
+                            held.clear();
+                            a->ended = a->done = true;
+                        }
+                    }
+                    promote_reads();
+                    return;
+                }
+            }
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
@@ -4156,7 +4384,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (!read_line.empty() && (!answering || piece_due())) {
                     const double t = now_ms();
                     read_turn_next(answering);
-                    if (answering) piece_ms = now_ms() - t;
+                    if (answering) piece_ms = std::max(0.0, (now_ms() - t) - last_read_cb_ms);
                     rounds = 0;
                     rounds_ms = 0;
                 } else if (answering) {
